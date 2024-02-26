@@ -1,0 +1,122 @@
+import gbm
+import numpy as np
+from gbm.finder import BurstCatalog
+from gbm.finder import TriggerFtp
+import os
+
+burstcat = BurstCatalog()
+BGO_1 = 0
+BGO_2 = 0
+parent_dir = '/home/act/Documents/GBM Research'
+
+sliced_burstcat = burstcat.slices([('t50', 0.0, 0.1), ('bcat_detector_mask', '00000000000100', '11111100000000')])
+
+targ_list = sliced_burstcat.get_table(columns=('trigger_name', 't50', 'bcat_detector_mask', 't90', 't90_start', 't90_error', 'trigger_time'))
+np.savetxt('MGF_target_list_2.dat',targ_list, fmt="%s")
+
+detect = targ_list[0][2]
+targ = targ_list[len(targ_list)-1][0]
+path = os.path.join(parent_dir, targ)
+os.mkdir(targ)
+
+name = targ.replace('bn', '')
+trig_finder = TriggerFtp(name)
+
+
+if detect[0] == '1':
+    trig_finder.get_tte(path, dets='n0')
+if detect[1] =='1':
+    trig_finder.get_tte(path, dets='n1')
+if detect[2] =='1':
+    trig_finder.get_tte(path, dets='n2')
+if detect[3] =='1':
+    trig_finder.get_tte(path, dets='n3')
+if detect[4] =='1':
+    trig_finder.get_tte(path, dets='n4')
+if detect[5] =='1':
+    trig_finder.get_tte(path, dets='n5')
+if detect[6] =='1':
+    trig_finder.get_tte(path, dets='n6')
+if detect[7] == '1':
+    trig_finder.get_tte(path, dets='n7')
+if detect[8] =='1':
+    trig_finder.get_tte(path, dets='n8')
+if detect[9] =='1':
+    trig_finder.get_tte(path, dets='n9')
+if detect[10] =='1':
+    trig_finder.get_tte(path, dets='na')
+if detect[11] =='1':
+    trig_finder.get_tte(path, dets='nb')
+
+
+for element in detect[0:6:1]:
+    BGO_1 +=float(element)
+
+for element in detect[6:13:1]:
+    BGO_2 +=float(element)
+
+if BGO_1 >= BGO_2:
+    trig_finder.get_tte(path, dets='b0')
+       
+elif BGO_1 < BGO_2:
+    trig_finder.get_tte(path, dets='b1')
+                
+#print(detect, BGO_1, BGO_2)
+BGO_1 = 0
+BGO_2 = 0
+
+index = len(targ_list)
+
+for i in range(1, index):
+    detect = targ_list[i][2]
+    targ = targ_list[i][0]
+    print(detect)
+    path = os.path.join(parent_dir, targ)
+    os.mkdir(path)
+
+    name = targ.replace('bn', '')
+    trig_finder.set_trigger(name)
+
+    if detect[0] == '1':
+        trig_finder.get_tte(path, dets='n0')
+    if detect[1] =='1':
+        trig_finder.get_tte(path, dets='n1')
+    if detect[2] =='1':
+        trig_finder.get_tte(path, dets='n2')
+    if detect[3] =='1':
+        trig_finder.get_tte(path, dets='n3')
+    if detect[4] =='1':
+        trig_finder.get_tte(path, dets='n4')
+    if detect[5] =='1':
+        trig_finder.get_tte(path, dets='n5')
+    if detect[6] =='1':
+        trig_finder.get_tte(path, dets='n6')
+    if detect[7] == '1':
+        trig_finder.get_tte(path, dets='n7')
+    if detect[8] =='1':
+        trig_finder.get_tte(path, dets='n8')
+    if detect[9] =='1':
+        trig_finder.get_tte(path, dets='n9')
+    if detect[10] =='1':
+        trig_finder.get_tte(path, dets='na')
+    if detect[11] =='1':
+        trig_finder.get_tte(path, dets='nb')
+
+
+    for element in detect[0:6:1]:
+        BGO_1 +=float(element)
+
+    for element in detect[6:13:1]:
+        BGO_2 +=float(element)
+
+    if BGO_1 > BGO_2:
+        trig_finder.get_tte(path, dets='b0')
+       
+    elif BGO_1 < BGO_2:
+        trig_finder.get_tte(path, dets='b1')
+                
+    #print(detect, BGO_1, BGO_2)
+    BGO_1 = 0
+    BGO_2 = 0
+  
+
