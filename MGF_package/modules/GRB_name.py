@@ -10,7 +10,7 @@ def run():
     # Validate the input format (e.g., "bnYYMMDDfff")
     if not user_input.isdigit() or len(user_input) != 9:
         print('Error: input must be 9 digits.')
-        return 1
+        return None
     
     grb_full_name = f'GRB{user_input}'
     GBM_id = f'bn{user_input}'  
@@ -19,13 +19,13 @@ def run():
     trigcat = TriggerCatalog()
     try:
         trigger = trigcat.slice('trigger_name', lo=GBM_id, hi=GBM_id)
-        detectors = trigger.get_table(columns=['DETECTOR_MASK'])
+        detectors = trigger.get_table(columns=['DETECTOR_MASK', ])
         detectors = str(detectors['DETECTOR_MASK'][0])
         print(f'Found trigger: {trigger}')
         trig_finder = TriggerFinder(user_input)
     except Exception as e:
         print(f'Error retrieving trigger: {e}')
-        return 1
+        return None
     
     # Create base output directory
     base_dir = Path("OUT_DIR")
@@ -52,4 +52,4 @@ def run():
     trig_finder.get_tte(burst_dir, dets="b0" if bgo_1 >= bgo_2 else "b1")
     trig_finder.get_rsp2(burst_dir, ctime=False, dets="b0" if bgo_1 >= bgo_2 else "b1")
 
-    return 0
+    return burst_dir
