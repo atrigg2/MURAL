@@ -1,8 +1,30 @@
+# import glob
 from pathlib import Path
 from gdt.missions.fermi.gbm.finders import TriggerFinder
 from gdt.missions.fermi.gbm.catalogs import TriggerCatalog
 
 NAME = 'grb'
+
+def file_exists(burst_dir, det_name, file_type="tte"):
+    det_name = det_name.lower()
+
+    if file_type == "tte":
+        # Look for any file that contains "_tte_" and the detector token
+        for f in burst_dir.iterdir():
+            name = f.name.lower()
+            if "_tte_" in name and f"_{det_name}_" in name:
+                return True
+        return False
+
+    if file_type == "rsp2":
+        # Look for any *.rsp2 file that contains the detector token
+        for f in burst_dir.iterdir():
+            name = f.name.lower()
+            if name.endswith(".rsp2") and f"_{det_name}_" in name:
+                return True
+        return False
+
+    raise ValueError("file_type must be 'tte' or 'rsp2'")
 
 def run():
     user_input = input('Enter GBM Burst ID: ').strip()
@@ -43,13 +65,31 @@ def run():
     for i, det_name in enumerate(nai_names):
         if detectors[i] == '1':
             print(f"Detector {det_name} was involved in the GRB analysis.")
-            trig_finder.get_tte(burst_dir, det_name)
-            trig_finder.get_rsp2(burst_dir, ctime=False, dets=det_name)
+            if not file_exists(burst_dir, det_name, "tte"):
+                trig_finder.get_tte(burst_dir, dets=det_name)
+            else:
+                print(f"TTE for {det_name} already exists. Skipping.")
+
+            if not file_exists(burst_dir, det_name, "rsp2"):
+                trig_finder.get_rsp2(burst_dir, ctime=False, dets=det_name)
+            else:
+                print(f"RSP2 for {det_name} already exists. Skipping.")
     
     bgo_1 = sum(float(x) for x in detectors[0:6])
     bgo_2 = sum(float(x) for x in detectors[6:13])
 
-    trig_finder.get_tte(burst_dir, dets="b0" if bgo_1 >= bgo_2 else "b1")
-    trig_finder.get_rsp2(burst_dir, ctime=False, dets="b0" if bgo_1 >= bgo_2 else "b1")
+    bgo_det = "b0" if bgo_1 >= bgo_2 else "b1"
+
+    print(f"Selected BGO detector: {bgo_det}")
+
+    if not file_exists(burst_dir, bgo_det, "tte"):
+        trig_finder.get_tte(burst_dir, dets=bgo_det)
+    else:
+        print(f"TTE for {bgo_det} already exists. Skipping.")
+
+    if not file_exists(burst_dir, bgo_det, "rsp2"):
+        trig_finder.get_rsp2(burst_dir, ctime=False, dets=bgo_det)
+    else:
+        print(f"RSP2 for {bgo_det} already exists. Skipping.")
 
     return burst_dir
