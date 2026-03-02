@@ -1,7 +1,8 @@
-from modules import GRB_name, data_redux, BB_analysis
+from modules import GRB_name, data_redux, BB_analysis, bkgd_fit
 
 ANALYSES = [
     ("Bayesian Blocks analysis", BB_analysis.run),
+    ("Background Fitting Test", bkgd_fit.run),
 ]
 
 def show_analysis_menu():
@@ -20,6 +21,17 @@ def main():
     if not prep:
         print("Stopping (data reduction failed).")
         return 1
+    
+    session = {
+        'prep': prep,
+        'bb_result': None,
+    }
+
+    print("\nRunning Bayesian Blocks (pipeline step)...")
+    session["bb_result"] = BB_analysis.run(session)
+    if session["bb_result"] is None:
+        print("Stopping (Bayesian Blocks failed).")
+        return 1
 
     while True:
         show_analysis_menu()
@@ -36,7 +48,9 @@ def main():
         idx = int(choice)
         if 1 <= idx <= len(ANALYSES):
             _, fn = ANALYSES[idx - 1]
-            fn(prep)  # <-- pass data reduction result
+            result = fn(session)
+            if fn == BB_analysis.run:
+                session["bb_result"] = result
         else:
             print("Invalid option.")
 
