@@ -31,23 +31,10 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
         rates.append(sum_cnts / sum_exps if sum_exps > 0 else 0.0)
         counts.append(sum_cnts)
 
-    result = BBResult(
+    return BBResult(
         edges=list(edges),
         rates=rates,
         counts=counts,
         p0=p0,
         dt=dt,
     )
-
-    if do_plot and rates:
-        plt.figure()
-        plt.step(result.edges, result.rates + [result.rates[-1]], where="post", linewidth=2)
-        plt.xlim(result.edges[0], result.edges[-1])
-        plt.title("Bayesian Blocks rates")
-        plt.xlabel("Time (s)")
-        plt.ylabel("Rate")
-        plt.show()
-    elif do_plot:
-        print("No Bayesian Blocks bins were produced (rates empty).")
-
-    return result
