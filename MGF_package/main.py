@@ -1,8 +1,9 @@
-from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot
+from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot, t90_analysis
 
 ANALYSES = [
     ("Bayesian Blocks analysis", BB_analysis.run),
     ("Light curve plotting", None),
+    ("Duration calculation", None),
 ]
 
 def show_analysis_menu():
@@ -41,6 +42,38 @@ def run_lightcurve_menu(session):
         else:
             print('Invalid option.')
 
+
+def show_duration_menu():
+    print('\nDuration calculation options:')
+    print(' 1. T50')
+    print(' 2. T90')
+    print(' 3. T100')
+    print(' 0. Back to main menu')
+
+
+def run_duration_menu(session):
+    while True:
+        show_duration_menu()
+        choice = input('Choose a duration option: ').strip()
+
+        if choice == '0':
+            return
+        
+        elif choice == '1':
+            print('\nCalculating T50...')
+            session['duration_result'] = t90_analysis.run(session, mode='t50')
+
+        elif choice == '2':
+            print('\nCalculating T90...')
+            session['duration_result'] = t90_analysis.run(session, mode='t90')
+
+        elif choice == '3':
+            print('\nCalculating T100...')
+            session['duration_result'] = t90_analysis.run(session, mode='t100')
+
+        else:
+            print('Invalid option.')
+
 def main():
     burst_dir = GRB_name.run()
     if not burst_dir:
@@ -56,6 +89,7 @@ def main():
         'prep': prep,
         'bb_result': None,
         'bkgd_fit': None,
+        'duration_result': None,
     }
 
     print("\nRunning Bayesian Blocks (pipeline step)...")
@@ -91,6 +125,10 @@ def main():
         
         if label == 'Light curve plotting':
             run_lightcurve_menu(session)
+            continue
+
+        if label == 'Duration calculation':
+            run_duration_menu(session)
             continue
 
         print(f"\nRunning {label}...")
