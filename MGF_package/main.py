@@ -1,8 +1,8 @@
-from modules import GRB_name, data_redux, BB_analysis, bkgd_fit
+from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot
 
 ANALYSES = [
     ("Bayesian Blocks analysis", BB_analysis.run),
-    ("Background Fitting Test", bkgd_fit.run),
+    ("Light curve plotting", None),
 ]
 
 def show_analysis_menu():
@@ -10,6 +10,36 @@ def show_analysis_menu():
     for i, (label, _) in enumerate(ANALYSES, start=1):
         print(f" {i}. {label}")
     print(" 0. Quit")
+
+def show_lightcurve_menu():
+    print('\nLight curve plotting options:')
+    print(' 1. Light curve')
+    print(' 2. Light curve + background')
+    print(' 3. Light curve + background + Bayesian Blocks')
+    print(' 0. Back to main menu')
+
+def run_lightcurve_menu(session):
+    while True:
+        show_lightcurve_menu()
+        choice = input('Choose a light curve option: ').strip()
+
+        if choice == '0':
+            return
+        
+        elif choice == '1':
+            print('\nPlotting light curve...')
+            lightcurve_plot.run(session, mode='without_background')
+
+        elif choice == '2':
+            print('\nPlotting light curve with background...')
+            lightcurve_plot.run(session, mode='with_background')
+
+        elif choice == '3':
+            print('\nPlotting light curve with background and Bayesian Blocks...')
+            lightcurve_plot.run(session, mode='with_background_and_bb')
+
+        else:
+            print('Invalid option.')
 
 def main():
     burst_dir = GRB_name.run()
@@ -25,12 +55,19 @@ def main():
     session = {
         'prep': prep,
         'bb_result': None,
+        'bkgd_fit': None,
     }
 
     print("\nRunning Bayesian Blocks (pipeline step)...")
     session["bb_result"] = BB_analysis.run(session)
     if session["bb_result"] is None:
         print("Stopping (Bayesian Blocks failed).")
+        return 1
+    
+    print("\nRunning background fitting (pipeline step)...")
+    session["bkgd_fit"] = bkgd_fit.run(session)
+    if session["bkgd_fit"] is None:
+        print("Stopping (background fitting failed).")
         return 1
 
     while True:
@@ -46,13 +83,24 @@ def main():
             continue
 
         idx = int(choice)
-        if 1 <= idx <= len(ANALYSES):
-            _, fn = ANALYSES[idx - 1]
-            result = fn(session)
-            if fn == BB_analysis.run:
-                session["bb_result"] = result
-        else:
-            print("Invalid option.")
+        if not (1 <= idx <= len(ANALYSES)):
+            print('Plpease enter a number.')
+            continue
+        
+        label, fn = ANALYSES[idx - 1]
+        
+        if label == 'Light curve plotting':
+            run_lightcurve_menu(session)
+            continue
+
+        print(f"\nRunning {label}...")
+        result = fn(session)
+
+        if fn == BB_analysis.run:
+            session["bb_result"] = result
+            if result is not None:
+                print('Re-running background fitting with updated Bayesian Blocks...')
+                session["bkgd_fit"] = bkgd_fit.run(session)
 
 if __name__ == "__main__":
     raise SystemExit(main())
