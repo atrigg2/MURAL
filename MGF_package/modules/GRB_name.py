@@ -1,7 +1,7 @@
 # import glob
 from pathlib import Path
 from gdt.missions.fermi.gbm.finders import TriggerFinder
-from gdt.missions.fermi.gbm.catalogs import TriggerCatalog
+from gdt.missions.fermi.gbm.catalogs import BurstCatalog
 
 NAME = 'grb'
 
@@ -38,11 +38,11 @@ def run():
     GBM_id = f'bn{user_input}'  
     print(f'GRB full name: {grb_full_name}')
 
-    trigcat = TriggerCatalog()
+    trigcat = BurstCatalog()
     try:
         trigger = trigcat.slice('trigger_name', lo=GBM_id, hi=GBM_id)
-        detectors = trigger.get_table(columns=['DETECTOR_MASK', ])
-        detectors = str(detectors['DETECTOR_MASK'][0])
+        detectors = trigger.get_table(columns=['BCAT_DETECTOR_MASK', ])
+        detectors = str(detectors['BCAT_DETECTOR_MASK'][0])
         print(f'Found trigger: {trigger}')
         trig_finder = TriggerFinder(user_input)
     except Exception as e:
