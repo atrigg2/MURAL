@@ -21,6 +21,10 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
     bb_phaii = tte_merge.to_phaii(bin_by_time, dt, time_ref=0.0)
     edges = bayesian_blocks(t, fitness="events", p0=p0)
 
+    print("\nBayesian Block edges:")
+    for i, edge in enumerate(edges):
+        print(f"  edge[{i}] = {edge:.6f}")
+
     rates = []
     counts = []
 
