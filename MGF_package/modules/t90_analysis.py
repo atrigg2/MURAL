@@ -42,7 +42,6 @@ def robust_txx(
     bin_edges = np.asarray(bin_edges, dtype=float)
     total_counts = np.asarray(total_counts, dtype=float)
     count_errors = np.asarray(count_errors, dtype=float)
-    print(bin_edges)
 
     cum_tot = np.cumsum(total_counts)
     total = cum_tot[-1]
