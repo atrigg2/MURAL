@@ -1,9 +1,10 @@
-from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot, t90_analysis
+from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot, t90_analysis, MGF_temp_test
 
 ANALYSES = [
     ("Bayesian Blocks analysis", BB_analysis.run),
     ("Light curve plotting", None),
     ("Duration calculation", None),
+    ("MGF temporal test", MGF_temp_test.run),
 ]
 
 def show_analysis_menu():
@@ -90,6 +91,7 @@ def main():
         'bb_result': None,
         'bkgd_fit': None,
         'duration_result': None,
+        'mgf_temp_result': None,
     }
 
     print("\nRunning Bayesian Blocks (pipeline step)...")
@@ -139,6 +141,9 @@ def main():
             if result is not None:
                 print('Re-running background fitting with updated Bayesian Blocks...')
                 session["bkgd_fit"] = bkgd_fit.run(session)
+                
+        elif fn == MGF_temp_test.run:
+            session["mgf_temp_result"] = result
 
 if __name__ == "__main__":
     raise SystemExit(main())
