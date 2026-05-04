@@ -55,7 +55,7 @@ def run():
 
     # Create GRB-specific directory
     burst_dir = base_dir / grb_full_name / 'data'
-    burst_dir.mkdir(exist_ok=True)
+    burst_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Using directory: {burst_dir.resolve()}")
 
