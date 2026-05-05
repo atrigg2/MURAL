@@ -33,6 +33,7 @@ class SpectralFitResult:
     detectors: List[str]
     fitter: Any
     model: Any
+    resolved_results: Any = None
 
 
 class SpectralFitterPstat(SpectralFitter):
@@ -191,11 +192,89 @@ def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_
 
     print(f"Saved spectral fit plot: {outfile}")
 
+def _time_resolved_intervals_from_bb(session) -> List[Tuple[float, float]]:
+    bb_result = session["bb_result"]
+    if bb_result is None:
+        raise ValueError("session['bb_result'] is required for time-resolved spectral fitting.")
+
+    edges = np.asarray(bb_result.edges, dtype=float)
+    if len(edges) < 4:
+        raise RuntimeError("Bayesian Blocks must provide at least 4 edges for time-resolved BB intervals.")
+
+    burst_edges = edges[1:-1]
+    intervals = [(float(burst_edges[i]), float(burst_edges[i + 1])) for i in range(len(burst_edges) - 1)]
+    return intervals
+
+
+def _time_resolved_intervals_from_user_input(session, interval_input) -> List[Tuple[float, float]]:
+    if interval_input is None:
+        raise ValueError("interval_input is required when interval_mode='user_intervals'.")
+
+    t100_start, t100_stop = _time_integrated_interval_from_bb(session)
+
+    user_interval_mode = interval_input.get("user_interval_mode")
+
+    if user_interval_mode == "bin_width":
+        bin_width = float(interval_input["bin_width"])
+        if bin_width <= 0:
+            raise ValueError("bin_width must be positive.")
+
+        intervals = []
+        current_start = t100_start
+
+        while current_start < t100_stop:
+            current_stop = current_start + bin_width
+
+            if current_stop > t100_stop:
+                current_stop = t100_stop
+
+            intervals.append((float(current_start), float(current_stop)))
+            current_start = current_stop
+
+        return intervals
+
+    elif user_interval_mode == "manual_edges":
+        edges = [float(x) for x in interval_input["bin_edges"]]
+
+        if len(edges) < 2:
+            raise ValueError("At least two bin edges are required.")
+
+        if any(edges[i] >= edges[i + 1] for i in range(len(edges) - 1)):
+            raise ValueError("Bin edges must be strictly increasing.")
+
+        intervals = [(float(edges[i]), float(edges[i + 1])) for i in range(len(edges) - 1)]
+        return intervals
+
+    else:
+        raise ValueError(
+            "user_interval_mode must be one of: 'bin_width', 'manual_edges'"
+        )
+
+
+def _build_time_resolved_intervals(
+    session,
+    interval_mode: str,
+    interval_input=None,
+) -> List[Tuple[float, float]]:
+    interval_mode = interval_mode.lower()
+
+    if interval_mode == "bb_intervals":
+        return _time_resolved_intervals_from_bb(session)
+
+    elif interval_mode == "user_intervals":
+        return _time_resolved_intervals_from_user_input(session, interval_input)
+
+    else:
+        raise ValueError(
+            "interval_mode must be one of: 'bb_intervals', 'user_intervals'"
+        )    
+
 
 def _fit_time_integrated_single_model(
     session,
     model: str,
     statistic: str,
+    src_range: Tuple[float, float] = None,
 ) -> SpectralFitResult:
     prep = session["prep"]
     bb_result = session["bb_result"]
@@ -211,12 +290,14 @@ def _fit_time_integrated_single_model(
     spectral_model, model_name = _get_model(model)
     fitter_class, statistic_name = _get_fitter_class(statistic)
 
-    src_range = _time_integrated_interval_from_bb(session)
+    if src_range is None:
+        src_range = _time_integrated_interval_from_bb(session)
     detectors, tte_files, rsp_files = _load_detector_collections(burst_dir)
 
     print("Time-integrated spectral analysis")
     print(f"Model:     {model_name}")
     print(f"Statistic: {statistic_name}")
+    print("Method:    Nelder-Mead")
     print(f"Interval:  ({src_range[0]:.6f}, {src_range[1]:.6f})")
     print(f"Detectors: {', '.join(detectors)}")
 
@@ -250,8 +331,13 @@ def _fit_time_integrated_single_model(
         bgo_kwargs={'energy_range': (cfg.bgo_emin, cfg.bgo_emax)},
     )
 
-    fitter = fitter_class(phas, bkgds.to_list(), rsps.to_list())
-    fitter.fit(spectral_model)
+    fitter = fitter_class(
+        phas,
+        bkgds.to_list(),
+        rsps.to_list(),
+        method='Nelder-Mead',
+    )
+    fitter.fit(spectral_model, options={'maxiter': 10000})
 
     print(f"Fit statistic: {fitter.statistic}")
     print(f"Degrees of freedom: {fitter.dof}")
@@ -277,6 +363,64 @@ def _fit_time_integrated_single_model(
         fitter=fitter,
         model=spectral_model,
     )
+
+
+def _fit_best_model_for_src_range(
+    session,
+    src_range: Tuple[float, float],
+    statistic: str,
+) -> SpectralFitResult:
+    powerlaw_result = _fit_time_integrated_single_model(
+        session,
+        model="powerlaw",
+        statistic=statistic,
+        src_range=src_range,
+    )
+    comptonized_result = _fit_time_integrated_single_model(
+        session,
+        model="comptonized",
+        statistic=statistic,
+        src_range=src_range,
+    )
+    band_result = _fit_time_integrated_single_model(
+        session,
+        model="band",
+        statistic=statistic,
+        src_range=src_range,
+    )
+
+    delta_pl_comp = powerlaw_result.fitter.statistic - comptonized_result.fitter.statistic
+    delta_comp_band = comptonized_result.fitter.statistic - band_result.fitter.statistic
+
+    print("\nBest-fit model comparison")
+    print(f"Interval: ({src_range[0]:.6f}, {src_range[1]:.6f})")
+    print(
+        f"Power-law:   statistic = {powerlaw_result.fitter.statistic:.6f}, "
+        f"dof = {powerlaw_result.fitter.dof}"
+    )
+    print(
+        f"Comptonized: statistic = {comptonized_result.fitter.statistic:.6f}, "
+        f"dof = {comptonized_result.fitter.dof}"
+    )
+    print(
+        f"Band:        statistic = {band_result.fitter.statistic:.6f}, "
+        f"dof = {band_result.fitter.dof}"
+    )
+
+    print(f"Δstat (PL -> Comp):   {delta_pl_comp:.6f}")
+    print(f"Δstat (Comp -> Band): {delta_comp_band:.6f}")
+
+    selected_result = powerlaw_result
+
+    if delta_pl_comp > 8.58:
+        selected_result = comptonized_result
+
+        if delta_comp_band > 11.83:
+            selected_result = band_result
+
+    print(f"Selected best-fit model: {selected_result.model_name}")
+
+    return selected_result
 
 
 def _run_time_integrated(
@@ -365,8 +509,67 @@ def _run_time_resolved(
     session,
     model: str = "comptonized",
     statistic: str = "pstat",
+    interval_mode: str = "bb_intervals",
+    interval_input=None,
 ) -> SpectralFitResult:
-    raise NotImplementedError("Time-resolved spectral fitting is not built yet.")
+    prep = session["prep"]
+    bb_result = session["bb_result"]
+    bkgd_result = session["bkgd_fit"]
+
+    if prep is None:
+        raise ValueError("session['prep'] is required for spectral fitting.")
+    if bb_result is None:
+        raise ValueError("session['bb_result'] is required for spectral fitting.")
+    if bkgd_result is None:
+        raise ValueError("session['bkgd_fit'] is required for spectral fitting.")
+
+    intervals = _build_time_resolved_intervals(
+        session,
+        interval_mode=interval_mode,
+        interval_input=interval_input,
+    )
+
+    print("Time-resolved spectral analysis")
+    print(f"Model:         {model}")
+    print(f"Statistic:     {statistic}")
+    print(f"Interval mode: {interval_mode}")
+    print("Intervals:")
+    for src_range in intervals:
+        print(f"  ({src_range[0]:.6f}, {src_range[1]:.6f})")
+
+    resolved_results = []
+
+    for src_range in intervals:
+        print(f"\nFitting interval ({src_range[0]:.6f}, {src_range[1]:.6f})")
+
+        if model.lower() == "best_fit":
+            result = _fit_best_model_for_src_range(
+                session,
+                src_range=src_range,
+                statistic=statistic,
+            )
+        else:
+            result = _fit_time_integrated_single_model(
+                session,
+                model=model,
+                statistic=statistic,
+                src_range=src_range,
+            )
+
+        resolved_results.append(result)
+
+    detectors = resolved_results[0].detectors if len(resolved_results) > 0 else []
+
+    return SpectralFitResult(
+        mode="time_resolved",
+        model_name=model,
+        statistic_name=statistic,
+        src_range=None,
+        detectors=detectors,
+        fitter=None,
+        model=None,
+        resolved_results=resolved_results,
+    )
 
 
 def run(
@@ -374,6 +577,8 @@ def run(
     mode: str = "time_integrated",
     model: str = "comptonized",
     statistic: str = "pstat",
+    interval_mode: str = None,
+    interval_input=None,
 ) -> SpectralFitResult:
     mode = mode.lower()
 
@@ -389,6 +594,8 @@ def run(
             session,
             model=model,
             statistic=statistic,
+            interval_mode=interval_mode,
+            interval_input=interval_input,
         )
 
     else:
