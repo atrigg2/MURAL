@@ -17,7 +17,7 @@ from gdt.core.background.fitter import BackgroundFitter
 from gdt.core.background.binned import Polynomial
 from gdt.core.binning.unbinned import bin_by_time
 from gdt.core.spectra.fitting import (
-    SpectralFitter,
+    SpectralFitter, 
     SpectralFitterCstat,
     SpectralFitterPgstat,
 )
