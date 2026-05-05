@@ -14,13 +14,27 @@ def show_analysis_menu():
         print(f" {i}. {label}")
     print(" 0. Quit")
 
+def show_spectral_time_menu():
+    print('\nSpectral fitting options:')
+    print(' 1. Time-integrated spectral fit')
+    print(' 2. Time-resolved spectral fit')
+    print(' 0. Back to main menu')
+
+
+def show_time_resolved_interval_menu():
+    print('\nTime-resolved interval options:')
+    print(' 1. Bayesian Block intervals')
+    print(' 2. User-defined intervals')
+    print(' 0. Back to spectral fitting menu')
+
+
 def show_spectral_model_menu():
     print('\nSpectral fitting model options:')
     print(' 1. Best-fit model')
     print(' 2. Power-law')
     print(' 3. Comptonized')
     print(' 4. Band')
-    print(' 0. Back to main menu')
+    print(' 0. Back')
 
 
 def show_spectral_stat_menu():
@@ -28,7 +42,92 @@ def show_spectral_stat_menu():
     print(' 1. cstat')
     print(' 2. pstat')
     print(' 3. pgstat')
-    print(' 0. Back to model menu')
+    print(' 0. Back')
+
+
+def show_user_interval_input_menu():
+    print('\nUser-defined interval options:')
+    print(' 1. Enter a bin size to divide T100')
+    print(' 2. Manual bin edges')
+    print(' 0. Back to interval menu')
+
+
+def choose_user_defined_intervals():
+    while True:
+        show_user_interval_input_menu()
+        choice = input('Choose a user-defined interval option: ').strip()
+
+        if choice == '0':
+            return None
+
+        elif choice == '1':
+            value = input(
+                'Enter a bin size in seconds. '
+                'T100 will be divided into consecutive intervals of this length, '
+                'with any remainder used as the final interval: '
+            ).strip()
+
+            try:
+                bin_width = float(value)
+            except ValueError:
+                print('Please enter a valid number.')
+                continue
+
+            if bin_width <= 0:
+                print('Bin width must be positive.')
+                continue
+
+            return {
+                'user_interval_mode': 'bin_width',
+                'bin_width': bin_width,
+            }
+
+        elif choice == '2':
+            value = input(
+                'Enter comma-separated bin edges in seconds '
+                '(example: -0.012, -0.004, 0.004, 0.012): '
+            ).strip()
+
+            try:
+                edges = [float(x.strip()) for x in value.split(',') if x.strip() != '']
+            except ValueError:
+                print('Please enter only comma-separated numeric values.')
+                continue
+
+            if len(edges) < 2:
+                print('You must provide at least two edges.')
+                continue
+
+            if any(edges[i] >= edges[i + 1] for i in range(len(edges) - 1)):
+                print('Bin edges must be strictly increasing.')
+                continue
+
+            return {
+                'user_interval_mode': 'manual_edges',
+                'bin_edges': edges,
+            }
+
+        else:
+            print('Invalid option.')
+
+
+def choose_spectral_model():
+    while True:
+        show_spectral_model_menu()
+        choice = input('Choose a spectral model option: ').strip()
+
+        if choice == '0':
+            return None
+        elif choice == '1':
+            return 'best_fit'
+        elif choice == '2':
+            return 'powerlaw'
+        elif choice == '3':
+            return 'comptonized'
+        elif choice == '4':
+            return 'band'
+        else:
+            print('Invalid option.')
 
 
 def choose_spectral_statistic():
@@ -48,64 +147,77 @@ def choose_spectral_statistic():
             print('Invalid option.')
 
 
-def run_spectral_menu(session):
+def choose_time_resolved_interval_mode():
     while True:
-        show_spectral_model_menu()
-        choice = input('Choose a spectral fitting option: ').strip()
+        show_time_resolved_interval_menu()
+        choice = input('Choose a time-resolved interval option: ').strip()
 
         if choice == '0':
+            return None
+        elif choice == '1':
+            return 'bb_intervals'
+        elif choice == '2':
+            return 'user_intervals'
+        else:
+            print('Invalid option.')
+
+
+def run_spectral_menu(session):
+    while True:
+        show_spectral_time_menu()
+        time_choice = input('Choose a spectral fitting option: ').strip()
+
+        if time_choice == '0':
             return
 
-        elif choice == '1':
-            statistic = choose_spectral_statistic()
-            if statistic is None:
-                continue
-            print('\nRunning best-fit spectral model analysis...')
-            session['spectral_result'] = spectral_fitting.run(
-                session,
-                mode='time_integrated',
-                model='best_fit',
-                statistic=statistic,
-            )
+        elif time_choice == '1':
+            mode = 'time_integrated'
+            interval_mode = None
+            interval_input = None
 
-        elif choice == '2':
-            statistic = choose_spectral_statistic()
-            if statistic is None:
+        elif time_choice == '2':
+            mode = 'time_resolved'
+            interval_mode = choose_time_resolved_interval_mode()
+            if interval_mode is None:
                 continue
-            print('\nRunning power-law spectral analysis...')
-            session['spectral_result'] = spectral_fitting.run(
-                session,
-                mode='time_integrated',
-                model='powerlaw',
-                statistic=statistic,
-            )
 
-        elif choice == '3':
-            statistic = choose_spectral_statistic()
-            if statistic is None:
-                continue
-            print('\nRunning comptonized spectral analysis...')
-            session['spectral_result'] = spectral_fitting.run(
-                session,
-                mode='time_integrated',
-                model='comptonized',
-                statistic=statistic,
-            )
-
-        elif choice == '4':
-            statistic = choose_spectral_statistic()
-            if statistic is None:
-                continue
-            print('\nRunning Band spectral analysis...')
-            session['spectral_result'] = spectral_fitting.run(
-                session,
-                mode='time_integrated',
-                model='band',
-                statistic=statistic,
-            )
+            interval_input = None
+            if interval_mode == 'user_intervals':
+                interval_input = choose_user_defined_intervals()
+                if interval_input is None:
+                    continue
 
         else:
             print('Invalid option.')
+            continue
+
+        model = choose_spectral_model()
+        if model is None:
+            continue
+
+        statistic = choose_spectral_statistic()
+        if statistic is None:
+            continue
+
+        if mode == 'time_integrated':
+            print('\nRunning time-integrated spectral analysis...')
+            session['spectral_result'] = spectral_fitting.run(
+                session,
+                mode='time_integrated',
+                model=model,
+                statistic=statistic,
+            )
+        else:
+            print('\nRunning time-resolved spectral analysis...')
+            session['spectral_result'] = spectral_fitting.run(
+                session,
+                mode='time_resolved',
+                interval_mode=interval_mode,
+                interval_input=interval_input,
+                model=model,
+                statistic=statistic,
+            )
+            
 
 def show_lightcurve_menu():
     print('\nLight curve plotting options:')
