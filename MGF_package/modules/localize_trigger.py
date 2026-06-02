@@ -1,0 +1,654 @@
+from pathlib import Path
+import glob
+
+import numpy as np
+import astropy.units as u
+from astropy.stats import bayesian_blocks
+
+from gdt.core.phaii import Phaii
+from gdt.core.background.fitter import BackgroundFitter
+from gdt.core.background.binned import Polynomial
+from gdt.core.background.primitives import BackgroundRates
+from gdt.missions.fermi.gbm.trigdat import Trigdat
+from gdt.missions.fermi.time import Time
+from gdt.missions.fermi.gbm.localization.dol.legacy_dol import legacy_DoL, legacy_dtorad
+from gdt.missions.fermi.gbm.localization.dol import legacy_spectral_models
+
+
+DET_IDS = [
+    'n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6',
+    'n7', 'n8', 'n9', 'na', 'nb', 'b0', 'b1'
+]
+
+
+def _load_trigdat(trigger_directory):
+    trigger_directory = Path(trigger_directory)
+    trigdat_files = sorted(trigger_directory.glob('*trigdat*'))
+
+    if not trigdat_files:
+        raise FileNotFoundError(f'No trigdat file found in {trigger_directory}')
+
+    trigdat_file = trigdat_files[-1]
+    print(f'Using trigdat file: {trigdat_file}')
+
+    return Trigdat.open(trigdat_file)
+
+
+def _make_edges(s0, s1, bin_sec):
+    """Return time bin edges inside [s0, s1] with at least one bin."""
+    s0, s1 = float(s0), float(s1)
+
+    if s1 <= s0:
+        return np.array([s0, s0 + bin_sec])
+
+    n = int(np.floor((s1 - s0) / bin_sec))
+
+    if n < 1:
+        return np.array([s0, min(s1, s0 + bin_sec)])
+
+    edges = s0 + np.arange(n + 1) * bin_sec
+    edges[-1] = min(edges[-1], s1)
+
+    return edges
+
+
+def _fix_intervals_for_lc(lc, intervals, bin_sec):
+    """Clip background intervals to light-curve range and ensure each spans at least one bin."""
+    lo = np.asarray(lc.lo_edges, float)
+    hi = np.asarray(lc.hi_edges, float)
+
+    tmin = float(lo[0])
+    tmax = float(hi[-1])
+
+    out = []
+
+    for a, b in intervals:
+        a = float(a)
+        b = float(b)
+
+        a = max(a, tmin)
+        b = min(b, tmax)
+
+        if b - a < bin_sec:
+            mid = 0.5 * (a + b)
+            a = max(tmin, mid - 0.5 * bin_sec)
+            b = min(tmax, mid + 0.5 * bin_sec)
+
+        if b > a:
+            out.append([a, b])
+
+    return out
+
+
+def _ensure_finite(mrates, brates, eps=1e-6):
+    """Sanitize rates for DoL: no NaN, Inf, or non-positive background values."""
+    mrates = np.asarray(mrates, dtype=np.float32)
+    brates = np.asarray(brates, dtype=np.float32)
+
+    mrates[~np.isfinite(mrates)] = 0.0
+    mrates[mrates < 0] = 0.0
+
+    bad = ~np.isfinite(brates) | (brates <= 0)
+    if np.any(bad):
+        brates[bad] = eps
+
+    return mrates, brates
+
+
+def _compute_rates(par_in, trigdat):
+    timescale = par_in['timescale'] * 1000.0
+    background_intervals = par_in['background_intervals']
+    polynomial_order = par_in['poly_order']
+    bin_sec = timescale / 1000.0
+
+    if len(background_intervals) == 1:
+        polynomial_order = 0
+        par_in['poly_order'] = 0
+
+    mrates = {}
+    brates = {}
+
+    for det in DET_IDS:
+        phaii_det = trigdat.to_phaii(det, timescale=timescale)
+
+        mrates_list = [
+            phaii_det.to_spectrum(time_range=s).rates
+            for s in par_in['source_intervals']
+        ]
+        mrates[det] = np.sum(mrates_list, axis=0)
+
+        lc_det = phaii_det.to_lightcurve()
+        bg_fixed = _fix_intervals_for_lc(lc_det, background_intervals, bin_sec)
+
+        if not bg_fixed:
+            brates[det] = np.zeros_like(mrates[det], dtype=np.float32)
+            continue
+
+        if len(bg_fixed) == 1:
+            brates[det] = phaii_det.to_spectrum(time_range=tuple(bg_fixed[0])).rates
+
+        else:
+            bkg_slices = [
+                phaii_det.slice_time(time_ranges=b)
+                for b in background_intervals
+            ]
+
+            phaii_det_back = Phaii.merge(bkg_slices)
+
+            fitter = BackgroundFitter.from_phaii(phaii_det_back, Polynomial)
+            fitter.fit(order=polynomial_order)
+
+            back_rates_sum = 0.0
+
+            for s0, s1 in par_in['source_intervals']:
+                edges = _make_edges(s0, s1, bin_sec)
+
+                if edges.size < 2:
+                    continue
+
+                left = edges[:-1]
+                right = edges[1:]
+
+                rate, rate_uncert = fitter._method.interpolate(left, right)
+
+                exposure = np.array([
+                    phaii_det_back.get_exposure((tstart, tstop))
+                    for tstart, tstop in zip(left, right)
+                ])
+
+                back = BackgroundRates(
+                    rate,
+                    rate_uncert,
+                    left,
+                    right,
+                    np.asarray(phaii_det_back.ebounds.low_edges(), dtype=float),
+                    np.asarray(phaii_det_back.ebounds.high_edges(), dtype=float),
+                    exposure=exposure,
+                )
+
+                if back.count_uncertainty.ndim == 1:
+                    back._count_uncertainty = back._count_uncertainty[np.newaxis, :]
+
+                back_rates_sum += back.integrate_time(
+                    tstart=left[0],
+                    tstop=right[-1],
+                ).rates
+
+            brates[det] = back_rates_sum
+
+    mrates_arr = np.array(list(mrates.values()), dtype=np.float32)
+    brates_arr = np.array(list(brates.values()), dtype=np.float32)
+
+    return _ensure_finite(mrates_arr, brates_arr)
+
+
+def _get_spacecraft_info(trigdat):
+    trigtime = Time(trigdat.trigtime, format='fermi')
+    trigframe = trigdat.poshist.at(trigtime)
+
+    quat = np.array([
+        trigframe.quaternion.x,
+        trigframe.quaternion.y,
+        trigframe.quaternion.z,
+        trigframe.quaternion.w,
+    ], dtype=np.float64)
+
+    scpos = trigframe.obsgeoloc.get_xyz().to_value(u.km)
+
+    return scpos, quat, trigframe, trigtime
+
+
+def _propose_background_intervals_from_bb(
+    bb_edges,
+    block_scores,
+    peak_block_idx,
+    source_interval,
+    timescale,
+    min_duration=5.0,
+    max_duration=20.0,
+):
+    """
+    Propose nearby quiet pre- and post-source background intervals from
+    TRIGDAT Bayesian Blocks.
+
+    This function is diagnostic only for now. The returned intervals are
+    not yet passed into the DoL background fit.
+    """
+
+    source_start, source_stop = source_interval
+
+    block_scores = np.asarray(block_scores, dtype=float)
+
+    non_source_scores = np.delete(block_scores, peak_block_idx)
+    non_source_scores = non_source_scores[np.isfinite(non_source_scores)]
+
+    if non_source_scores.size == 0:
+        raise RuntimeError('No non-source Bayesian Blocks available for background selection.')
+
+    baseline = float(np.nanmedian(non_source_scores))
+    mad = float(np.nanmedian(np.abs(non_source_scores - baseline)))
+
+    if mad > 0:
+        rate_limit = baseline + 3.0 * mad
+    else:
+        rate_limit = baseline * 1.25
+
+    guard_time = max(4.0 * timescale, 0.256)
+
+    def choose_interval(candidate_indices, side):
+        for idx in candidate_indices:
+            start = float(bb_edges[idx])
+            stop = float(bb_edges[idx + 1])
+            rate = float(block_scores[idx])
+
+            if not np.isfinite(rate) or rate > rate_limit:
+                continue
+
+            if side == 'before':
+                stop = min(stop, source_start - guard_time)
+
+                if stop - start < min_duration:
+                    continue
+
+                start = max(start, stop - max_duration)
+
+            else:
+                start = max(start, source_stop + guard_time)
+
+                if stop - start < min_duration:
+                    continue
+
+                stop = min(stop, start + max_duration)
+
+            if stop > start:
+                return (start, stop)
+
+        return None
+
+    pre_interval = choose_interval(
+        range(peak_block_idx - 1, -1, -1),
+        side='before',
+    )
+
+    post_interval = choose_interval(
+        range(peak_block_idx + 1, len(block_scores)),
+        side='after',
+    )
+
+    background_intervals = []
+
+    if pre_interval is not None:
+        background_intervals.append(pre_interval)
+
+    if post_interval is not None:
+        background_intervals.append(post_interval)
+
+    return {
+        'background_intervals': background_intervals,
+        'baseline_rate': baseline,
+        'rate_limit': rate_limit,
+        'guard_time': guard_time,
+    }
+
+
+def _derive_source_intervals_from_trigdat_bb(
+    trigdat,
+    timescale=0.064,
+    channels_selection='standard',
+    p0=0.05,
+):
+    """
+    Derive a preliminary localization source interval from Bayesian Blocks
+    on the summed TRIGDAT NaI light curve.
+
+    This is separate from the later TTE-based Bayesian Blocks analysis.
+    """
+
+    if channels_selection == 'standard':
+        energy_range = (50.0, 300.0)
+    elif channels_selection == 'low':
+        energy_range = (8.0, 50.0)
+    else:
+        raise ValueError("channels_selection must be 'standard' or 'low'")
+
+    nai_dets = DET_IDS[:12]
+
+    summed_rates = None
+    summed_var = None
+    lo_edges = None
+    hi_edges = None
+
+    for det in nai_dets:
+        phaii_det = trigdat.to_phaii(det, timescale=timescale * 1000.0)
+
+        try:
+            lc_det = phaii_det.to_lightcurve(energy_range=energy_range)
+        except TypeError:
+            print(
+                'Warning: phaii.to_lightcurve() did not accept energy_range; '
+                'using full-energy light curve for TRIGDAT BB source selection.'
+            )
+            lc_det = phaii_det.to_lightcurve()
+
+        rates = np.asarray(lc_det.rates, dtype=float)
+
+        lo = np.asarray(lc_det.lo_edges, dtype=float)
+        hi = np.asarray(lc_det.hi_edges, dtype=float)
+        exposure = hi - lo
+
+        if hasattr(lc_det, 'rate_uncertainty'):
+            rate_uncertainty = np.asarray(lc_det.rate_uncertainty, dtype=float)
+        elif hasattr(lc_det, 'count_uncertainty'):
+            count_uncertainty = np.asarray(lc_det.count_uncertainty, dtype=float)
+            rate_uncertainty = count_uncertainty / exposure
+        else:
+            counts = np.maximum(rates * exposure, 1.0)
+            rate_uncertainty = np.sqrt(counts) / exposure
+
+        if summed_rates is None:
+            summed_rates = rates.copy()
+            summed_var = rate_uncertainty ** 2
+            lo_edges = lo
+            hi_edges = hi
+        else:
+            summed_rates += rates
+            summed_var += rate_uncertainty ** 2
+
+    summed_uncertainty = np.sqrt(summed_var)
+    centroids = 0.5 * (lo_edges + hi_edges)
+
+    valid = (
+        np.isfinite(centroids)
+        & np.isfinite(summed_rates)
+        & np.isfinite(summed_uncertainty)
+        & (summed_uncertainty > 0)
+    )
+
+    if np.count_nonzero(valid) < 3:
+        raise RuntimeError('Not enough valid TRIGDAT bins for Bayesian Blocks source selection.')
+
+    bb_edges = bayesian_blocks(
+        centroids[valid],
+        x=summed_rates[valid],
+        sigma=summed_uncertainty[valid],
+        fitness='measures',
+        p0=p0,
+    )
+
+    if len(bb_edges) >= 2:
+        block_scores = []
+
+        for start, stop in zip(bb_edges[:-1], bb_edges[1:]):
+            in_block = (
+                valid
+                & (centroids >= start)
+                & (centroids < stop)
+            )
+
+            if np.any(in_block):
+                mean_rate = np.nanmean(summed_rates[in_block])
+                block_scores.append(mean_rate)
+            else:
+                block_scores.append(-np.inf)
+
+        block_scores = np.asarray(block_scores, dtype=float)
+
+        peak_block_idx = int(np.nanargmax(block_scores))
+        source_start = float(bb_edges[peak_block_idx])
+        source_stop = float(bb_edges[peak_block_idx + 1])
+
+    else:
+        peak_idx = int(np.nanargmax(summed_rates))
+        source_start = float(lo_edges[peak_idx])
+        source_stop = float(hi_edges[peak_idx])
+
+    if source_stop <= source_start:
+        peak_idx = int(np.nanargmax(summed_rates))
+        source_start = float(lo_edges[peak_idx])
+        source_stop = float(hi_edges[peak_idx])
+
+    source_interval = (source_start, source_stop)
+
+    background_proposal = _propose_background_intervals_from_bb(
+        bb_edges=bb_edges,
+        block_scores=block_scores,
+        peak_block_idx=peak_block_idx,
+        source_interval=source_interval,
+        timescale=timescale,
+    )
+
+    print('\nTRIGDAT Bayesian Blocks source selection:')
+    print(f' BB edges: {bb_edges}')
+    print(f' Source interval: ({source_start:.6f}, {source_stop:.6f}) s')
+
+    print('\nProposed TRIGDAT background intervals:')
+    print(f" Baseline rate: {background_proposal['baseline_rate']:.3f}")
+    print(f" Quiet-rate limit: {background_proposal['rate_limit']:.3f}")
+    print(f" Guard time: {background_proposal['guard_time']:.3f} s")
+
+    for interval in background_proposal['background_intervals']:
+        print(f' Background interval: ({interval[0]:.6f}, {interval[1]:.6f}) s')
+
+    return (
+        [(source_start, source_stop)],
+        background_proposal['background_intervals'],
+    )
+
+
+def _select_energy_range(selection):
+    if selection == 'standard':
+        crange = np.array([3, 4], dtype=np.int32)
+    elif selection == 'low':
+        crange = np.array([1, 2], dtype=np.int32)
+    else:
+        raise ValueError("channels_selection must be 'standard' or 'low'")
+
+    energies = np.array(
+        [3.4, 10.0, 22.0, 44.0, 95.0, 300.0, 500.0, 800.0, 2000.0],
+        dtype=np.float32,
+    )
+
+    return crange, energies
+
+
+def _run_dol_localization(
+    par_in,
+    crange,
+    mrates,
+    brates,
+    sc_pos,
+    sc_quat,
+    energies,
+    trigdat,
+    trigger_directory,
+):
+    sduration = sum([s[1] - s[0] for s in par_in['source_intervals']])
+    bgduration = sduration
+    fname = par_in['trigger_number']
+
+    if np.array_equal(crange, [1, 2]):
+        spec = [('Soft: ', legacy_spectral_models.band_soft)]
+        locrates = [legacy_spectral_models.band_soft_5_50]
+    else:
+        spec = None
+        locrates = None
+
+    fra = np.float32(trigdat.fsw_locations[-1].location[0])
+    fdec = np.float32(trigdat.fsw_locations[-1].location[1])
+    sc_time = np.int64(trigdat.trigtime)
+    scat_opt = np.int32(1)
+
+    dol = legacy_DoL(spec=spec, locrates=locrates, verbose=False)
+
+    return dol.eval(
+        crange,
+        mrates,
+        brates,
+        sduration,
+        bgduration,
+        sc_pos,
+        sc_quat,
+        energies,
+        fra,
+        fdec,
+        sc_time,
+        scat_opt,
+        fname,
+        str(trigger_directory),
+    )
+
+
+def _summarize_output(output):
+    best = output['best']
+
+    return {
+        'ra': float(best['ra'] * legacy_dtorad),
+        'dec': float(best['dec'] * legacy_dtorad),
+        'err': float(best['err']),
+        'zen': float(best['zen'] * legacy_dtorad),
+        'nchi2': float(best['nchi2']),
+        'model_rates': int(best['ispec']),
+    }
+
+def _select_detectors_from_localization(output, nai_max_angle=60.0):
+    det_angles = output['det_ang_best']
+    det_angles_deg = np.asarray(det_angles, dtype=float) * legacy_dtorad
+
+    nai_detectors = []
+    nai_angles = {}
+
+    for det, angle in zip(DET_IDS[:12], det_angles_deg[:12]):
+        nai_angles[det] = float(angle)
+
+        if angle < nai_max_angle:
+            nai_detectors.append(det)
+
+    bgo0_side = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5']
+    bgo1_side = ['n6', 'n7', 'n8', 'n9', 'na', 'nb']
+
+    bgo0_count = sum(det in nai_detectors for det in bgo0_side)
+    bgo1_count = sum(det in nai_detectors for det in bgo1_side)
+
+    bgo_detector = 'b0' if bgo0_count >= bgo1_count else 'b1'
+
+    return {
+        'nai_detectors': nai_detectors,
+        'nai_angles': nai_angles,
+        'bgo_detector': bgo_detector,
+        'bgo_angles': {},
+        'all_selected': nai_detectors + [bgo_detector],
+    }
+
+
+def run(
+    trigger_directory,
+    trigger_number,
+    source_intervals=None,
+    background_intervals=None,
+    timescale=1.024,
+    poly_order=1,
+    channels_selection='standard',
+):
+    """
+    Run a non-interactive DoL localization from a local trigdat file.
+
+    Parameters
+    ----------
+    trigger_directory : str or Path
+        Directory containing the trigdat file.
+
+    trigger_number : str
+        GBM trigger number as 9 digits, without the leading 'bn'.
+
+    source_intervals : list[tuple]
+        Source intervals in seconds relative to trigger time.
+
+    background_intervals : list[tuple]
+        Background intervals in seconds relative to trigger time.
+
+    timescale : float
+        TRIGDAT binning timescale in seconds.
+
+    poly_order : int
+        Polynomial background order.
+
+    channels_selection : str
+        Either 'standard' or 'low'.
+
+    Returns
+    -------
+    dict
+        Localization result summary plus the raw DoL output.
+    """
+
+    trigger_directory = Path(trigger_directory)
+
+    trigdat = _load_trigdat(trigger_directory)
+
+    if source_intervals is None or background_intervals is None:
+        derived_source_intervals, derived_background_intervals = (
+            _derive_source_intervals_from_trigdat_bb(
+                trigdat,
+                timescale=timescale,
+                channels_selection=channels_selection,
+            )
+        )
+
+        if source_intervals is None:
+            source_intervals = derived_source_intervals
+
+        if background_intervals is None:
+            background_intervals = derived_background_intervals
+
+    par_in = {
+        'trigger_number': str(trigger_number),
+        'source_intervals': source_intervals,
+        'background_intervals': background_intervals,
+        'timescale': timescale,
+        'poly_order': poly_order,
+    }
+
+    mrates, brates = _compute_rates(par_in, trigdat)
+
+    if np.any(~np.isfinite(brates)) or np.any(brates <= 0):
+        print('Note: floored/cleaned some background rates to keep DoL stable.')
+
+    sc_pos, sc_quat, trigframe, trigtime = _get_spacecraft_info(trigdat)
+    crange, energies = _select_energy_range(channels_selection)
+
+    output = _run_dol_localization(
+        par_in,
+        crange,
+        mrates,
+        brates,
+        sc_pos,
+        sc_quat,
+        energies,
+        trigdat,
+        trigger_directory,
+    )
+
+    summary = _summarize_output(output)
+    selected_detectors = _select_detectors_from_localization(output)
+
+    print('\nLocalization result:')
+    print(f" RA:       {summary['ra']:.3f} deg")
+    print(f" Dec:      {summary['dec']:.3f} deg")
+    print(f" Err:      {summary['err']:.3f} deg")
+    print(f" Zenith:   {summary['zen']:.3f} deg")
+    print(f" NChi2:    {summary['nchi2']:.3f}")
+
+    print('\nSelected detectors from localization:')
+    print(f" NaI: {selected_detectors['nai_detectors']}")
+    print(f" BGO: {selected_detectors['bgo_detector']}")
+
+    return {
+        'summary': summary,
+        'selected_detectors': selected_detectors,
+        'output': output,
+        'source_intervals': source_intervals,
+        'background_intervals': background_intervals,
+        'timescale': timescale,
+        'poly_order': poly_order,
+        'channels_selection': channels_selection,
+    }
