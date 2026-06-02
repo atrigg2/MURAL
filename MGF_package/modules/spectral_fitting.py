@@ -5,6 +5,8 @@ import re
 
 import numpy as np
 
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 
@@ -186,9 +188,9 @@ def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_
         fontsize=16
     )
 
-    plt.tight_layout()
-    # plt.savefig(outfile, dpi=500)
-    plt.show()
+    modelplot.fig.tight_layout()
+    modelplot.fig.savefig(outfile, dpi=500)
+    plt.close(modelplot.fig)
 
     print(f"Saved spectral fit plot: {outfile}")
 
