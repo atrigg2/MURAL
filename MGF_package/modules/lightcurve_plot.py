@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional, List
 
 import matplotlib.pyplot as plt
@@ -125,7 +126,18 @@ def run(session, mode: str, bin_rate: Optional[float] = None, time_ref: float = 
         raise ValueError(
             "mode must be one of: 'with_background', 'without_background', 'with_background_and_bb'"
         )
-    plt.show()
+    burst_name = Path(prep.config.burst_dir).parent.name
+    outdir = Path(prep.config.burst_dir).parent / "lightcurve_plots"
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    outfile = outdir / f"{burst_name}_{mode}.png"
+
+    fig = plt.gcf()
+    fig.tight_layout()
+    fig.savefig(outfile, dpi=300)
+    plt.close(fig)
+
+    print(f"Saved light curve plot: {outfile}")
 
     return LightcurvePlotResult(
         phaii=phaii,
