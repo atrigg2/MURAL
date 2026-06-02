@@ -1,11 +1,19 @@
 # import glob
 from pathlib import Path
 from gdt.missions.fermi.gbm.finders import TriggerFinder
-from gdt.missions.fermi.gbm.catalogs import BurstCatalog
+from gdt.missions.fermi.gbm.catalogs import BurstCatalog, TriggerCatalog
+from modules import localize_trigger
 
 NAME = 'grb'
 
-def file_exists(burst_dir, det_name, file_type="tte"):
+def file_exists(burst_dir, det_name=None, file_type="tte"):
+    if file_type == "trigdat":
+        for f in burst_dir.iterdir():
+            name = f.name.lower()
+            if "trigdat" in name and name.endswith(".fit"):
+                return True
+        return False
+
     det_name = det_name.lower()
 
     if file_type == "tte":
@@ -24,7 +32,8 @@ def file_exists(burst_dir, det_name, file_type="tte"):
                 return True
         return False
 
-    raise ValueError("file_type must be 'tte' or 'rsp2'")
+    raise ValueError("file_type must be 'tte', 'rsp2', or 'trigdat'")
+
 
 def run():
     user_input = input('Enter GBM Burst ID: ').strip()
@@ -38,15 +47,45 @@ def run():
     GBM_id = f'bn{user_input}'  
     print(f'GRB full name: {grb_full_name}')
 
-    trigcat = BurstCatalog()
+    trig_finder = None
+
+    in_burst_catalog = False
+    detectors = None
+
     try:
-        trigger = trigcat.slice('trigger_name', lo=GBM_id, hi=GBM_id)
-        detectors = trigger.get_table(columns=['BCAT_DETECTOR_MASK', ])
-        detectors = str(detectors['BCAT_DETECTOR_MASK'][0])
-        print(f'Found trigger: {trigger}')
+        burstcat = BurstCatalog()
+        burst = burstcat.slice('trigger_name', lo=GBM_id, hi=GBM_id)
+        burst_table = burst.get_table(columns=['BCAT_DETECTOR_MASK'])
+
+        if len(burst_table) > 0:
+            detectors = str(burst_table['BCAT_DETECTOR_MASK'][0])
+            in_burst_catalog = True
+            print(f'Found GRB in Burst Catalog: {burst}')
+
+    except Exception as e:
+        print(f'Burst Catalog lookup failed or event was not found there: {e}')
+
+    if not in_burst_catalog:
+        try:
+            trigcat = TriggerCatalog()
+            trigger = trigcat.slice('trigger_name', lo=GBM_id, hi=GBM_id)
+            trigger_table = trigger.get_table(columns=['TRIGGER_NAME'])
+
+            if len(trigger_table) == 0:
+                print(f'Error: {GBM_id} was not found in the GBM Trigger Catalog.')
+                return None
+
+            print(f'Found non-GRB or non-burst-catalog trigger in Trigger Catalog: {trigger}')
+            print('This event will require TRIGDAT localization before detector selection.')
+
+        except Exception as e:
+            print(f'Error retrieving trigger from Trigger Catalog: {e}')
+            return None
+        
+    try:
         trig_finder = TriggerFinder(user_input)
     except Exception as e:
-        print(f'Error retrieving trigger: {e}')
+        print(f'Error accessing HEASARC trigger data directory for {GBM_id}: {e}')
         return None
     
     # Create base output directory
@@ -58,6 +97,46 @@ def run():
     burst_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Using directory: {burst_dir.resolve()}")
+
+    if not file_exists(burst_dir, file_type="trigdat"):
+        print("Downloading TRIGDAT file...")
+        trig_finder.get_trigdat(burst_dir)
+    else:
+        print("TRIGDAT file already exists. Skipping.")
+
+    if not in_burst_catalog:
+        print('\nThis trigger is not in the GBM Burst Catalog.')
+        print('Running TRIGDAT localization with Bayesian Blocks-derived intervals...')
+
+        loc_result = localize_trigger.run(
+            trigger_directory=burst_dir,
+            trigger_number=user_input,
+            source_intervals=None,
+            background_intervals=None,
+            timescale=0.064,
+            poly_order=1,
+            channels_selection='standard',
+        )
+
+        print('\nPreliminary localization complete.')
+        selected_detectors = loc_result['selected_detectors']['all_selected']
+
+        print('\nDownloading TTE/RSP2 files for localized detector selection...')
+
+        for det_name in selected_detectors:
+            print(f"Detector {det_name} selected from localization.")
+
+            if not file_exists(burst_dir, det_name, "tte"):
+                trig_finder.get_tte(burst_dir, dets=det_name)
+            else:
+                print(f"TTE for {det_name} already exists. Skipping.")
+
+            if not file_exists(burst_dir, det_name, "rsp2"):
+                trig_finder.get_rsp2(burst_dir, ctime=False, dets=det_name)
+            else:
+                print(f"RSP2 for {det_name} already exists. Skipping.")
+
+        return burst_dir
 
     # Logic using dectcor mask to determine which detectors were involved in the GRB analysis
     nai_names = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9', 'na', 'nb']
