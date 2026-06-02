@@ -125,8 +125,8 @@ def run(burst_dir):
 
         # source slice (time + energy)
         tte_src = (
-            tte.slice_time([cfg.src_t0, cfg.src_t1])
-               .slice_energy((cfg.nai_emin, cfg.nai_emax))
+            tte.slice_energy((cfg.nai_emin, cfg.nai_emax))
+               .slice_time([cfg.src_t0, cfg.src_t1])
         )
         merge.append(tte_src)
 
@@ -139,8 +139,8 @@ def run(burst_dir):
 
         # source slice appended for merging
         tte_b_src = (
-            tte_b.slice_time([cfg.src_t0, cfg.src_t1])
-                 .slice_energy((cfg.bgo_emin, cfg.bgo_emax))
+            tte_b.slice_energy((cfg.bgo_emin, cfg.bgo_emax))
+                 .slice_time([cfg.src_t0, cfg.src_t1])
         )
         merge.append(tte_b_src)
 
