@@ -3,8 +3,23 @@ from pathlib import Path
 from typing import Optional, List, Any
 
 # If you use gdt for TTE:
-from gdt.core.data_primitives import TimeEnergyBins  # optional typing, safe if available
 from gdt.missions.fermi.gbm.tte import GbmTte
+
+import re
+
+
+try:
+    from modules.config_loader import (
+        load_burst_defaults,
+        save_burst_defaults,
+        burst_defaults_config_path,
+    )
+except ImportError:
+    from config_loader import (
+        load_burst_defaults,
+        save_burst_defaults,
+        burst_defaults_config_path,
+    )
 
 
 @dataclass
@@ -39,8 +54,20 @@ def _prompt_float(prompt: str, default: float) -> float:
     return float(raw)
 
 
-import re
-from pathlib import Path
+def _get_default(config, keys, fallback):
+    value = config
+
+    for key in keys:
+        if not isinstance(value, dict) or key not in value:
+            return fallback
+
+        value = value[key]
+
+    if value is None:
+        return fallback
+
+    return value
+
 
 def _find_detector_files(burst_dir: Path):
     files = sorted(burst_dir.glob("*"))
@@ -73,17 +100,49 @@ def run(burst_dir):
         print(f"Error: burst_dir not found: {burst_dir}")
         return None
 
+    defaults = load_burst_defaults(burst_dir)
+
+    if defaults is None:
+        print("No burst defaults YAML found; using first-run prompt values.")
+        defaults = {}
+    else:
+        print(f"Loaded burst defaults: {burst_defaults_config_path(burst_dir)}")
+
     print("\nPreprocess inputs (press Enter to accept defaults)")
     try:
-        nai_emin = _prompt_float("NaI Emin (keV)", 8.0)
-        nai_emax = _prompt_float("NaI Emax (keV)", 900.0)
-        bgo_emin = _prompt_float("BGO Emin (keV)", 200.0)
-        bgo_emax = _prompt_float("BGO Emax (keV)", 40000.0)
+        nai_emin = _prompt_float(
+            "NaI Emin (keV)",
+            _get_default(defaults, ["preprocess", "nai", "emin"], 8.0),
+        )
+        nai_emax = _prompt_float(
+            "NaI Emax (keV)",
+            _get_default(defaults, ["preprocess", "nai", "emax"], 900.0),
+        )
+        bgo_emin = _prompt_float(
+            "BGO Emin (keV)",
+            _get_default(defaults, ["preprocess", "bgo", "emin"], 200.0),
+        )
+        bgo_emax = _prompt_float(
+            "BGO Emax (keV)",
+            _get_default(defaults, ["preprocess", "bgo", "emax"], 40000.0),
+        )
 
-        src_t0 = _prompt_float("Source window start (s)", -5.0)
-        src_t1 = _prompt_float("Source window end (s)", 50.0)
-        bkg_t0 = _prompt_float("Background window start (s)", -200.0)
-        bkg_t1 = _prompt_float("Background window end (s)", -50.0)
+        src_t0 = _prompt_float(
+            "Source window start (s)",
+            _get_default(defaults, ["preprocess", "source_window", "start"], -5.0),
+        )
+        src_t1 = _prompt_float(
+            "Source window end (s)",
+            _get_default(defaults, ["preprocess", "source_window", "stop"], 50.0),
+        )
+        bkg_t0 = _prompt_float(
+            "Background window start (s)",
+            _get_default(defaults, ["preprocess", "background_window", "start"], -200.0),
+        )
+        bkg_t1 = _prompt_float(
+            "Background window end (s)",
+            _get_default(defaults, ["preprocess", "background_window", "stop"], -50.0),
+        )
     except ValueError:
         print("Error: please enter numbers only for these fields.")
         return None
@@ -96,6 +155,21 @@ def run(burst_dir):
         bkg_t0=bkg_t0, bkg_t1=bkg_t1,
     )
 
+    if defaults is None:
+        accepted_defaults = {}
+    else:
+        accepted_defaults = defaults
+
+    accepted_defaults["preprocess"] = {
+        "nai": {"emin": cfg.nai_emin, "emax": cfg.nai_emax},
+        "bgo": {"emin": cfg.bgo_emin, "emax": cfg.bgo_emax},
+        "source_window": {"start": cfg.src_t0, "stop": cfg.src_t1},
+        "background_window": {"start": cfg.bkg_t0, "stop": cfg.bkg_t1},
+    }
+
+    save_burst_defaults(cfg.burst_dir, accepted_defaults)
+    print(f"Saved burst defaults: {burst_defaults_config_path(cfg.burst_dir)}")
+    
     # ---- Find detector files that were downloaded ----
     n_detect, b_detect = _find_detector_files(cfg.burst_dir)
 
