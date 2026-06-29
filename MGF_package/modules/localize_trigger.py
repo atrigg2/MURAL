@@ -5,14 +5,35 @@ import numpy as np
 import astropy.units as u
 from astropy.stats import bayesian_blocks
 
+import matplotlib
+matplotlib.use('Agg')
+from matplotlib import pyplot as plt
+
 from gdt.core.phaii import Phaii
 from gdt.core.background.fitter import BackgroundFitter
 from gdt.core.background.binned import Polynomial
 from gdt.core.background.primitives import BackgroundRates
+from gdt.core.plot.sky import EquatorialPlot
 from gdt.missions.fermi.gbm.trigdat import Trigdat
 from gdt.missions.fermi.time import Time
+from gdt.missions.fermi.gbm.localization import Chi2Grid, GbmHealPix
+from gdt.missions.fermi.gbm.localization import hitl_model
 from gdt.missions.fermi.gbm.localization.dol.legacy_dol import legacy_DoL, legacy_dtorad
 from gdt.missions.fermi.gbm.localization.dol import legacy_spectral_models
+
+
+try:
+    from modules.config_loader import (
+        load_burst_timing_config,
+        save_burst_timing_config,
+        burst_timing_config_path,
+    )
+except ImportError:
+    from config_loader import (
+        load_burst_timing_config,
+        save_burst_timing_config,
+        burst_timing_config_path,
+    )
 
 
 DET_IDS = [
@@ -498,6 +519,64 @@ def _run_dol_localization(
     )
 
 
+def _save_localization_map(
+    trigger_directory,
+    trigdat,
+    trigger_number,
+    output,
+    sc_pos,
+    sc_quat,
+):
+    trigger_directory = Path(trigger_directory)
+    burst_name = trigger_directory.parent.name
+
+    chi2grid_files = sorted(
+        trigger_directory.glob(f"chi2grid_bn{trigger_number}_*.dat")
+    )
+
+    if not chi2grid_files:
+        print("Warning: no chi2grid file found; localization map was not saved.")
+        return None
+
+    chi2grid_file = chi2grid_files[-1]
+
+    chi2grid = Chi2Grid.open(str(chi2grid_file))
+    chi2grid.quaternion = sc_quat
+    chi2grid.scpos = sc_pos * 1e3
+    chi2grid.trigtime = trigdat.trigtime
+
+    grb_loc = GbmHealPix.from_chi2grid(chi2grid, nside=1024)
+
+    grb_loc._frame = trigdat.poshist.at(Time(trigdat.trigtime, format='fermi'))
+    grb_loc._quaternion = grb_loc._frame.quaternion
+    grb_loc._scpos = grb_loc._frame.obsgeoloc
+
+    grb_loc = GbmHealPix.from_data(
+        grb_loc.prob,
+        trigtime=trigdat.trigtime,
+        quaternion=grb_loc._quaternion,
+        scpos=grb_loc._scpos,
+    )
+
+    az = np.degrees(output['best']['az'])
+    grb_loc = grb_loc.convolve(hitl_model, az)
+
+    skyplot = EquatorialPlot()
+    skyplot.add_localization(grb_loc, gradient=True)
+
+    outdir = trigger_directory.parent / "localization_plots"
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    outfile = outdir / f"{burst_name}_localization_map.png"
+
+    skyplot.fig.savefig(outfile, dpi=300)
+    plt.close(skyplot.fig)
+
+    print(f"Saved localization map: {outfile}")
+
+    return outfile
+
+
 def _summarize_output(output):
     best = output['best']
 
@@ -538,6 +617,58 @@ def _select_detectors_from_localization(output, nai_max_angle=60.0):
         'bgo_angles': {},
         'all_selected': nai_detectors + [bgo_detector],
     }
+
+
+def _intervals_to_yaml(intervals, ndigits=6):
+    if intervals is None:
+        return None
+
+    return [
+        [round(float(start), ndigits), round(float(stop), ndigits)]
+        for start, stop in intervals
+    ]
+
+
+def _save_localization_timing_config(
+    trigger_directory,
+    source_intervals,
+    background_intervals,
+    timescale,
+    poly_order,
+    channels_selection,
+    selected_detectors,
+    localization_map,
+):
+    timing_config = load_burst_timing_config(trigger_directory)
+
+    if timing_config is None:
+        timing_config = {}
+
+    timing_config["bayesian_blocks"] = timing_config.get("bayesian_blocks", {})
+    timing_config["bayesian_blocks"]["trigdat"] = {
+        "timescale": float(timescale),
+        "p0": 0.05,
+        "channels_selection": channels_selection,
+    }
+
+    timing_config["localization"] = {
+        "source_intervals": _intervals_to_yaml(source_intervals),
+        "background_intervals": _intervals_to_yaml(background_intervals),
+        "timescale": float(timescale),
+        "poly_order": int(poly_order),
+        "channels_selection": channels_selection,
+        "detector_selection": {
+            "nai_max_angle": 60.0,
+            "bgo_selection": "side_count",
+            "selected_nai": selected_detectors["nai_detectors"],
+            "selected_bgo": selected_detectors["bgo_detector"],
+            "all_selected": selected_detectors["all_selected"],
+        },
+        "localization_map": str(localization_map) if localization_map is not None else None,
+    }
+
+    save_burst_timing_config(trigger_directory, timing_config)
+    print(f"Saved burst timing config: {burst_timing_config_path(trigger_directory)}")
 
 
 def run(
@@ -628,8 +759,28 @@ def run(
         trigger_directory,
     )
 
+    localization_map = _save_localization_map(
+        trigger_directory,
+        trigdat,
+        str(trigger_number),
+        output,
+        sc_pos,
+        sc_quat,
+    )
+
     summary = _summarize_output(output)
     selected_detectors = _select_detectors_from_localization(output)
+
+    _save_localization_timing_config(
+        trigger_directory,
+        source_intervals,
+        background_intervals,
+        timescale,
+        poly_order,
+        channels_selection,
+        selected_detectors,
+        localization_map,
+    )
 
     print('\nLocalization result:')
     print(f" RA:       {summary['ra']:.3f} deg")
@@ -645,6 +796,7 @@ def run(
     return {
         'summary': summary,
         'selected_detectors': selected_detectors,
+        'localization_map': localization_map,
         'output': output,
         'source_intervals': source_intervals,
         'background_intervals': background_intervals,

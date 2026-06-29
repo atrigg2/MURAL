@@ -7,6 +7,20 @@ import numpy as np
 from gdt.core.binning.unbinned import bin_by_time
 
 
+try:
+    from modules.config_loader import (
+        load_burst_timing_config,
+        save_burst_timing_config,
+        burst_timing_config_path,
+    )
+except ImportError:
+    from config_loader import (
+        load_burst_timing_config,
+        save_burst_timing_config,
+        burst_timing_config_path,
+    )
+
+
 @dataclass
 class DurationResult:
     mode: str
@@ -164,6 +178,46 @@ def _plot_duration_cdf(
     plt.show(block=True)
 
 
+def _save_duration_timing_config(session, result):
+    prep = session["prep"]
+    burst_dir = prep.config.burst_dir
+
+    timing_config = load_burst_timing_config(burst_dir)
+
+    if timing_config is None:
+        timing_config = {}
+
+    timing_config["duration"] = timing_config.get("duration", {})
+
+    timing_config["duration"][result.mode] = {
+        "duration": float(result.duration),
+        "duration_err": float(result.duration_err),
+        "frac_lo": float(result.frac_lo),
+        "frac_hi": float(result.frac_hi),
+        "t_lo": float(result.t_lo),
+        "t_hi": float(result.t_hi),
+        "t_lo_err": float(result.t_lo_err),
+        "t_hi_err": float(result.t_hi_err),
+        "burst_tstart": float(result.burst_tstart),
+        "burst_tstop": float(result.burst_tstop),
+        "selected_edges": [
+            round(float(x), 6)
+            for x in result.selected_edges
+        ],
+        "selected_counts": [
+            float(x)
+            for x in result.selected_counts
+        ],
+        "selected_errors": [
+            float(x)
+            for x in result.selected_errors
+        ],
+    }
+
+    save_burst_timing_config(burst_dir, timing_config)
+    print(f"Saved burst timing config: {burst_timing_config_path(burst_dir)}")
+
+
 def run(session, mode: str = "t90") -> DurationResult:
     prep = session["prep"]
     bb_result = session["bb_result"]
@@ -229,13 +283,19 @@ def run(session, mode: str = "t90") -> DurationResult:
     selected_counts = total_counts[mask]
     selected_errors = count_errors[mask]
 
-    duration, duration_err = robust_txx(
-        selected_edges,
-        selected_counts,
-        selected_errors,
-        frac_lo,
-        frac_hi,
-    )
+    if mode == "t100":
+        duration = float(burst_tstop - burst_tstart)
+        duration_err = 0.0
+    else:
+        duration, duration_err = robust_txx(
+            selected_edges,
+            selected_counts,
+            selected_errors,
+            frac_lo,
+            frac_hi,
+        )
+
+    cum_counts = np.cumsum(selected_counts)
 
     cum_counts = np.cumsum(selected_counts)
     total = cum_counts[-1]
@@ -250,16 +310,28 @@ def run(session, mode: str = "t90") -> DurationResult:
     cdf_upper = np.clip(cdf_edges + FRMS, 0.0, 1.0)
     cdf_lower = np.clip(cdf_edges - FRMS, 0.0, 1.0)
 
-    t_lo = _crossing_time(cdf_edges, selected_edges, frac_lo)
-    t_hi = _crossing_time(cdf_edges, selected_edges, frac_hi)
+    if mode == "t100":
+        t_lo = float(burst_tstart)
+        t_hi = float(burst_tstop)
 
-    t_lo_u = _crossing_time(cdf_upper, selected_edges, frac_lo)
-    t_lo_l = _crossing_time(cdf_lower, selected_edges, frac_lo)
-    t_hi_u = _crossing_time(cdf_upper, selected_edges, frac_hi)
-    t_hi_l = _crossing_time(cdf_lower, selected_edges, frac_hi)
+        t_lo_u = t_lo
+        t_lo_l = t_lo
+        t_hi_u = t_hi
+        t_hi_l = t_hi
 
-    t_lo_err = abs(t_lo_u - t_lo_l) / 2.0
-    t_hi_err = abs(t_hi_u - t_hi_l) / 2.0
+        t_lo_err = 0.0
+        t_hi_err = 0.0
+    else:
+        t_lo = _crossing_time(cdf_edges, selected_edges, frac_lo)
+        t_hi = _crossing_time(cdf_edges, selected_edges, frac_hi)
+
+        t_lo_u = _crossing_time(cdf_upper, selected_edges, frac_lo)
+        t_lo_l = _crossing_time(cdf_lower, selected_edges, frac_lo)
+        t_hi_u = _crossing_time(cdf_upper, selected_edges, frac_hi)
+        t_hi_l = _crossing_time(cdf_lower, selected_edges, frac_hi)
+
+        t_lo_err = abs(t_lo_u - t_lo_l) / 2.0
+        t_hi_err = abs(t_hi_u - t_hi_l) / 2.0
 
     print(f"{duration_label} = {duration:.6f} ± {duration_err:.6f} s")
 
@@ -281,7 +353,7 @@ def run(session, mode: str = "t90") -> DurationResult:
         duration_err,
     )
 
-    return DurationResult(
+    result = DurationResult(
         mode=mode,
         duration=duration,
         duration_err=duration_err,
@@ -300,3 +372,7 @@ def run(session, mode: str = "t90") -> DurationResult:
         cdf_upper=cdf_upper,
         cdf_lower=cdf_lower,
     )
+
+    _save_duration_timing_config(session, result)
+
+    return result

@@ -26,6 +26,20 @@ from gdt.core.spectra.fitting import (
 from gdt.core.spectra.functions import PowerLaw, Comptonized, Band
 
 
+try:
+    from modules.config_loader import (
+        load_burst_spectral_config,
+        save_burst_spectral_config,
+        burst_spectral_config_path,
+    )
+except ImportError:
+    from config_loader import (
+        load_burst_spectral_config,
+        save_burst_spectral_config,
+        burst_spectral_config_path,
+    )
+
+
 @dataclass
 class SpectralFitResult:
     mode: str
@@ -36,6 +50,7 @@ class SpectralFitResult:
     fitter: Any
     model: Any
     resolved_results: Any = None
+    fluence: Any = None
 
 
 class SpectralFitterPstat(SpectralFitter):
@@ -194,6 +209,8 @@ def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_
 
     print(f"Saved spectral fit plot: {outfile}")
 
+    return outfile
+
 def _time_resolved_intervals_from_bb(session) -> List[Tuple[float, float]]:
     bb_result = session["bb_result"]
     if bb_result is None:
@@ -272,6 +289,290 @@ def _build_time_resolved_intervals(
         )    
 
 
+def _print_fit_parameters(fitter, spectral_model, confidence_level=0.9):
+    param_info = getattr(spectral_model, "param_list", None)
+
+    try:
+        asym_errors = fitter.asymmetric_errors(cl=confidence_level)
+    except Exception as exc:
+        asym_errors = None
+        print(
+            f"Warning: could not calculate {confidence_level:.0%} "
+            f"asymmetric parameter uncertainties: {exc}"
+        )
+
+    print(f"Best-fit parameters with {confidence_level:.0%} asymmetric uncertainties:")
+
+    parameter_records = []
+
+    for i, value in enumerate(fitter.parameters):
+        if param_info is not None and i < len(param_info):
+            name, unit, description = param_info[i]
+        else:
+            name = f"par[{i}]"
+            unit = ""
+            description = ""
+
+        unit_text = f" {unit}" if unit else ""
+        description_text = f" ({description})" if description else ""
+
+        if asym_errors is not None and i < len(asym_errors):
+            err_minus = abs(float(asym_errors[i][0]))
+            err_plus = abs(float(asym_errors[i][1]))
+
+            print(
+                f"  {name} = {float(value):.6g} "
+                f"-{err_minus:.6g} +{err_plus:.6g}"
+                f"{unit_text}{description_text}"
+            )
+        else:
+            print(
+                f"  {name} = {float(value):.6g}"
+                f"{unit_text}{description_text}"
+            )
+
+        record = {
+            "name": name,
+            "value": float(value),
+            "unit": unit,
+            "description": description,
+        }
+
+        if asym_errors is not None and i < len(asym_errors):
+            record["err_minus"] = err_minus
+            record["err_plus"] = err_plus
+            record["confidence_level"] = float(confidence_level)
+        else:
+            record["err_minus"] = None
+            record["err_plus"] = None
+            record["confidence_level"] = float(confidence_level)
+
+        parameter_records.append(record)
+
+    return parameter_records
+
+
+def _print_fluence(
+    fitter,
+    src_range,
+    energy_range,
+    confidence_level=0.9,
+    num_samples=10000,
+):
+    duration = float(src_range[1] - src_range[0])
+
+    if duration <= 0:
+        print("Warning: source interval duration is non-positive; fluence not calculated.")
+        return None
+
+    low_pct = 50.0 * (1.0 - confidence_level)
+    high_pct = 100.0 - low_pct
+
+    try:
+        photon_flux_samples = np.asarray(
+            fitter.sample_flux(
+                energy_range,
+                num_samples=num_samples,
+                energy=False,
+            ),
+            dtype=float,
+        )
+
+        energy_flux_samples = np.asarray(
+            fitter.sample_flux(
+                energy_range,
+                num_samples=num_samples,
+                energy=True,
+            ),
+            dtype=float,
+        )
+
+    except Exception as exc:
+        print(f"Warning: could not calculate fluence samples: {exc}")
+        return None
+
+    photon_fluence_samples = photon_flux_samples * duration
+    energy_fluence_samples = energy_flux_samples * duration
+
+    photon_fluence = float(np.median(photon_fluence_samples))
+    photon_lo = float(np.percentile(photon_fluence_samples, low_pct))
+    photon_hi = float(np.percentile(photon_fluence_samples, high_pct))
+
+    energy_fluence = float(np.median(energy_fluence_samples))
+    energy_lo = float(np.percentile(energy_fluence_samples, low_pct))
+    energy_hi = float(np.percentile(energy_fluence_samples, high_pct))
+
+    photon_err_minus = photon_fluence - photon_lo
+    photon_err_plus = photon_hi - photon_fluence
+
+    energy_err_minus = energy_fluence - energy_lo
+    energy_err_plus = energy_hi - energy_fluence
+
+    print(f"Fluence over {energy_range[0]:.1f}-{energy_range[1]:.1f} keV:")
+    print(
+        f"  Photon fluence = {photon_fluence:.6g} "
+        f"-{photon_err_minus:.6g} +{photon_err_plus:.6g} ph/cm^2"
+    )
+    print(
+        f"  Energy fluence = {energy_fluence:.6e} "
+        f"-{energy_err_minus:.6e} +{energy_err_plus:.6e} erg/cm^2"
+    )
+
+    return {
+        "energy_range": energy_range,
+        "duration": duration,
+        "confidence_level": confidence_level,
+        "photon_fluence": photon_fluence,
+        "photon_fluence_err_minus": photon_err_minus,
+        "photon_fluence_err_plus": photon_err_plus,
+        "energy_fluence": energy_fluence,
+        "energy_fluence_err_minus": energy_err_minus,
+        "energy_fluence_err_plus": energy_err_plus,
+    }
+
+
+def _range_to_yaml(src_range):
+    if src_range is None:
+        return None
+
+    return [round(float(src_range[0]), 6), round(float(src_range[1]), 6)]
+
+
+def _fluence_to_yaml(fluence):
+    if fluence is None:
+        return None
+
+    out = {}
+
+    for key, value in fluence.items():
+        if isinstance(value, tuple):
+            out[key] = [float(x) for x in value]
+        elif isinstance(value, list):
+            out[key] = [float(x) for x in value]
+        elif isinstance(value, np.ndarray):
+            out[key] = value.astype(float).tolist()
+        elif isinstance(value, (np.floating, np.integer)):
+            out[key] = float(value)
+        else:
+            out[key] = value
+
+    return out
+
+
+def _save_spectral_fit_config(
+    session,
+    analysis_mode,
+    model_name,
+    statistic_name,
+    src_range,
+    detectors,
+    fitter,
+    parameters,
+    fluence,
+    plot_path,
+):
+    prep = session["prep"]
+    cfg = prep.config
+    burst_dir = Path(cfg.burst_dir)
+
+    spectral_config = load_burst_spectral_config(burst_dir)
+
+    if spectral_config is None:
+        spectral_config = {}
+
+    spectral_config[analysis_mode] = spectral_config.get(analysis_mode, {})
+    spectral_config[analysis_mode]["fits"] = spectral_config[analysis_mode].get("fits", [])
+
+    fit_record = {
+        "analysis_mode": analysis_mode,
+        "model": model_name,
+        "statistic": statistic_name,
+        "method": "Nelder-Mead",
+        "maxiter": 10000,
+        "source_interval": _range_to_yaml(src_range),
+        "background_intervals": [
+            [float(cfg.bkg_t0), float(cfg.src_t0)],
+            [float(cfg.src_t1), float(cfg.bkg_t1)],
+        ],
+        "detectors": list(detectors),
+        "energy_ranges": {
+            "nai": [float(cfg.nai_emin), float(cfg.nai_emax)],
+            "bgo": [float(cfg.bgo_emin), float(cfg.bgo_emax)],
+        },
+        "fit_statistic": float(fitter.statistic),
+        "dof": int(fitter.dof),
+        "parameters": parameters,
+        "fluence": _fluence_to_yaml(fluence),
+        "plot": str(plot_path) if plot_path is not None else None,
+    }
+
+    spectral_config[analysis_mode]["fits"].append(fit_record)
+
+    save_burst_spectral_config(burst_dir, spectral_config)
+    print(f"Saved burst spectral config: {burst_spectral_config_path(burst_dir)}")
+
+
+def _save_best_fit_comparison_config(
+    session,
+    analysis_mode,
+    src_range,
+    statistic_name,
+    powerlaw_result,
+    comptonized_result,
+    band_result,
+    selected_result,
+    delta_pl_comp,
+    delta_comp_band,
+):
+    prep = session["prep"]
+    cfg = prep.config
+    burst_dir = Path(cfg.burst_dir)
+
+    spectral_config = load_burst_spectral_config(burst_dir)
+
+    if spectral_config is None:
+        spectral_config = {}
+
+    spectral_config[analysis_mode] = spectral_config.get(analysis_mode, {})
+    spectral_config[analysis_mode]["best_fit_comparisons"] = (
+        spectral_config[analysis_mode].get("best_fit_comparisons", [])
+    )
+
+    comparison_record = {
+        "analysis_mode": analysis_mode,
+        "statistic": statistic_name,
+        "source_interval": _range_to_yaml(src_range),
+        "candidates": {
+            "powerlaw": {
+                "fit_statistic": float(powerlaw_result.fitter.statistic),
+                "dof": int(powerlaw_result.fitter.dof),
+            },
+            "comptonized": {
+                "fit_statistic": float(comptonized_result.fitter.statistic),
+                "dof": int(comptonized_result.fitter.dof),
+            },
+            "band": {
+                "fit_statistic": float(band_result.fitter.statistic),
+                "dof": int(band_result.fitter.dof),
+            },
+        },
+        "delta_stat": {
+            "powerlaw_to_comptonized": float(delta_pl_comp),
+            "comptonized_to_band": float(delta_comp_band),
+        },
+        "selection_thresholds": {
+            "powerlaw_to_comptonized": 8.58,
+            "comptonized_to_band": 11.83,
+        },
+        "selected_model": selected_result.model_name,
+    }
+
+    spectral_config[analysis_mode]["best_fit_comparisons"].append(comparison_record)
+
+    save_burst_spectral_config(burst_dir, spectral_config)
+    print(f"Saved best-fit comparison: {burst_spectral_config_path(burst_dir)}")
+
+
 def _fit_time_integrated_single_model(
     session,
     model: str,
@@ -292,6 +593,8 @@ def _fit_time_integrated_single_model(
     spectral_model, model_name = _get_model(model)
     fitter_class, statistic_name = _get_fitter_class(statistic)
 
+    analysis_mode = "time_resolved" if src_range is not None else "time_integrated"
+
     if src_range is None:
         src_range = _time_integrated_interval_from_bb(session)
     detectors, tte_files, rsp_files = _load_detector_collections(burst_dir)
@@ -308,7 +611,7 @@ def _fit_time_integrated_single_model(
     rsps = []
 
     for tte_file, rsp_file in zip(tte_files, rsp_files):
-        tte_ts = tte_file.slice_time([cfg.bkg_t0, cfg.src_t1])
+        tte_ts = tte_file.slice_time([cfg.bkg_t0, cfg.bkg_t1])
         tte_phaii = tte_ts.to_phaii(bin_by_time, bb_result.dt, time_ref=0.0)
         phaiis.append(tte_phaii)
         rsps.append(rsp_file.extract_drm(atime=0.0))
@@ -316,7 +619,7 @@ def _fit_time_integrated_single_model(
     files = GbmDetectorCollection.from_list(phaiis, names=detectors)
     rsps = GbmDetectorCollection.from_list(rsps, names=detectors)
 
-    bkgd_range = [(cfg.bkg_t0, src_range[0]), (src_range[1], cfg.src_t1)]
+    bkgd_range = [(cfg.bkg_t0, cfg.src_t0), (cfg.src_t1, cfg.bkg_t1)]
     backfitters = [
         BackgroundFitter.from_phaii(file, Polynomial, time_ranges=bkgd_range)
         for file in files
@@ -344,7 +647,7 @@ def _fit_time_integrated_single_model(
     print(f"Fit statistic: {fitter.statistic}")
     print(f"Degrees of freedom: {fitter.dof}")
 
-    _plot_time_integrated_fit(
+    plot_path = _plot_time_integrated_fit(
         session,
         fitter,
         src_range,
@@ -352,9 +655,31 @@ def _fit_time_integrated_single_model(
         statistic_name,
     )
 
-    print("Best-fit parameters:")
-    for i, value in enumerate(fitter.parameters):
-        print(f"  par[{i}] = {value}")
+    parameters = _print_fit_parameters(
+        fitter,
+        spectral_model,
+        confidence_level=0.9,
+    )
+
+    fluence = _print_fluence(
+        fitter,
+        src_range,
+        energy_range=(cfg.nai_emin, cfg.bgo_emax),
+        confidence_level=0.9,
+    )
+
+    _save_spectral_fit_config(
+        session,
+        analysis_mode,
+        model_name,
+        statistic_name,
+        src_range,
+        detectors,
+        fitter,
+        parameters,
+        fluence,
+        plot_path,
+    )
 
     return SpectralFitResult(
         mode="time_integrated",
@@ -364,6 +689,7 @@ def _fit_time_integrated_single_model(
         detectors=detectors,
         fitter=fitter,
         model=spectral_model,
+        fluence=fluence,
     )
 
 
@@ -421,6 +747,19 @@ def _fit_best_model_for_src_range(
             selected_result = band_result
 
     print(f"Selected best-fit model: {selected_result.model_name}")
+
+    _save_best_fit_comparison_config(
+        session,
+        "time_resolved",
+        src_range,
+        statistic,
+        powerlaw_result,
+        comptonized_result,
+        band_result,
+        selected_result,
+        delta_pl_comp,
+        delta_comp_band,
+    )
 
     return selected_result
 
@@ -503,6 +842,19 @@ def _fit_time_integrated_best_model(
             selected_result = band_result
 
     print(f"Selected best-fit model: {selected_result.model_name}")
+
+    _save_best_fit_comparison_config(
+        session,
+        "time_integrated",
+        selected_result.src_range,
+        statistic,
+        powerlaw_result,
+        comptonized_result,
+        band_result,
+        selected_result,
+        delta_pl_comp,
+        delta_comp_band,
+    )
 
     return selected_result
 

@@ -11,6 +11,20 @@ from gdt.core.binning.unbinned import bin_by_time
 from gdt.missions.fermi.gbm.tte import GbmTte
 
 
+try:
+    from modules.config_loader import (
+        load_burst_defaults,
+        save_burst_defaults,
+        burst_defaults_config_path,
+    )
+except ImportError:
+    from config_loader import (
+        load_burst_defaults,
+        save_burst_defaults,
+        burst_defaults_config_path,
+    )
+
+
 @dataclass
 class PolyFitResult:
     order: int
@@ -165,6 +179,120 @@ def _build_source_exclusion_range(
     return [(t0, src_start), (src_stop, t1)]
 
 
+def _ranges_to_yaml(time_ranges):
+    if time_ranges is None:
+        return None
+
+    return [
+        [round(float(start), 6), round(float(stop), 6)]
+        for start, stop in time_ranges
+    ]
+
+
+def _ftest_to_yaml(ftest):
+    out = []
+
+    for item in ftest:
+        clean = {}
+
+        for key, value in item.items():
+            if isinstance(value, (np.floating, np.integer)):
+                clean[key] = float(value)
+            elif value is None:
+                clean[key] = None
+            else:
+                clean[key] = value
+
+        out.append(clean)
+
+    return out
+
+
+def _background_summary_to_yaml(summary):
+    if summary is None:
+        return None
+
+    tested_orders = {}
+
+    for order, result in summary.tested_orders.items():
+        tested_orders[int(order)] = {
+            "stat_name": result.stat_name,
+            "stat_total": float(result.stat_total),
+            "dof_total": float(result.dof_total),
+        }
+
+    return {
+        "best_order": int(summary.best_order),
+        "ftest": _ftest_to_yaml(summary.ftest),
+        "tested_orders": tested_orders,
+    }
+
+
+def _save_background_fit_defaults(
+    session,
+    result,
+    alpha,
+    orders,
+    bin_rate,
+    nai_fit_ranges,
+    bgo_fit_ranges,
+):
+    prep = session["prep"]
+    cfg = prep.config
+
+    defaults = load_burst_defaults(cfg.burst_dir)
+
+    if defaults is None:
+        defaults = {}
+
+    defaults["background_fit"] = {
+        "alpha": float(alpha),
+        "tested_orders": [int(order) for order in orders],
+        "bin_rate": float(bin_rate),
+        "background_window": {
+            "start": float(cfg.bkg_t0),
+            "stop": float(cfg.bkg_t1),
+        },
+        "source_window": {
+            "start": float(cfg.src_t0),
+            "stop": float(cfg.src_t1),
+        },
+        "fit_time_ranges": {
+            "nai": _ranges_to_yaml(nai_fit_ranges),
+            "bgo": _ranges_to_yaml(bgo_fit_ranges),
+        },
+        "nai": _background_summary_to_yaml(result.nai),
+        "bgo": _background_summary_to_yaml(result.bgo),
+    }
+
+    save_burst_defaults(cfg.burst_dir, defaults)
+    print(f"Saved burst defaults: {burst_defaults_config_path(cfg.burst_dir)}")
+
+
+def _saved_order_for_background_fit(cfg, detector_key):
+    defaults = load_burst_defaults(cfg.burst_dir)
+
+    if defaults is None:
+        return None
+
+    background_fit = defaults.get("background_fit")
+
+    if not isinstance(background_fit, dict):
+        return None
+
+    detector_fit = background_fit.get(detector_key)
+
+    if not isinstance(detector_fit, dict):
+        return None
+
+    best_order = detector_fit.get("best_order")
+
+    if best_order is None:
+        return None
+
+    return int(best_order)
+
+
 def run(
     session,
     alpha: float = 0.05,
@@ -196,10 +324,18 @@ def run(
     nai_bkgd_phaii = nai_bkgds.to_phaii(bin_by_time, bin_rate, time_ref=0.0)
     nai_src_range = _build_source_exclusion_range(nai_bkgd_phaii, src_start, src_stop)
 
+    nai_saved_order = _saved_order_for_background_fit(cfg, "nai")
+
+    if nai_saved_order is not None:
+        print(f"Using saved NaI background polynomial order: {nai_saved_order}")
+        nai_orders = [nai_saved_order]
+    else:
+        nai_orders = orders
+
     nai_fit_results = _fit_orders_and_cache(
         nai_bkgd_phaii,
         time_ranges=nai_src_range,
-        orders=orders,
+        orders=nai_orders,
     )
     _print_fit_diagnostics("NaI", nai_fit_results)
     nai_summary = _summarize_detector_fit(
@@ -210,15 +346,25 @@ def run(
         alpha,
     )
 
+    bgo_saved_order = None
     bgo_summary = None
     if bgo_bkgd is not None:
         bgo_bkgd_phaii = bgo_bkgd.to_phaii(bin_by_time, bin_rate, time_ref=0.0)
         bgo_src_range = _build_source_exclusion_range(bgo_bkgd_phaii, src_start, src_stop)
 
+        bgo_saved_order = _saved_order_for_background_fit(cfg, "bgo")
+
+        if bgo_saved_order is not None:
+            print(f"Using saved BGO background polynomial order: {bgo_saved_order}")
+            bgo_orders = [bgo_saved_order]
+        else:
+            bgo_orders = orders
+
+
         bgo_fit_results = _fit_orders_and_cache(
             bgo_bkgd_phaii,
             time_ranges=bgo_src_range,
-            orders=orders,
+            orders=bgo_orders,
         )
         _print_fit_diagnostics("BGO", bgo_fit_results)
         bgo_summary = _summarize_detector_fit(
@@ -231,7 +377,29 @@ def run(
     else:
         print("No BGO background provided; skipping BGO background fitting.")
 
-    return BackgroundFitResult(
+    result = BackgroundFitResult(
         nai=nai_summary,
         bgo=bgo_summary,
     )
+
+    used_saved_orders = (
+        nai_saved_order is not None
+        and (bgo_bkgd is None or bgo_saved_order is not None)
+    )
+
+    if used_saved_orders:
+        print("Keeping existing background_fit YAML diagnostics.")
+    else:
+        _save_background_fit_defaults(
+            session,
+            result,
+            alpha,
+            orders,
+            bin_rate,
+            nai_src_range,
+            bgo_src_range if bgo_summary is not None else None,
+        )
+
+    return result
+
+
