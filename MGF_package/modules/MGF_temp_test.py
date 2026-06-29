@@ -79,7 +79,7 @@ def _build_summed_background(session):
 
 def run(
     session,
-    max_width: float = 0.02,
+    max_width: float = 0.025,
     sig_snr: float = 3.5,
     nearest_sig_bin: float = 0.02,
 ) -> MGFTempTestResult:
