@@ -1,4 +1,13 @@
 from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot, t90_analysis, MGF_temp_test, spectral_fitting
+from pathlib import Path
+
+import argparse
+import pandas as pd
+
+try:
+    from modules.batch_manifest import load_burst_manifest
+except ImportError:
+    from batch_manifest import load_burst_manifest
 
 ANALYSES = [
     ("Bayesian Blocks analysis", BB_analysis.run),
@@ -8,11 +17,76 @@ ANALYSES = [
     ("Spectral fitting", None),
 ]
 
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Fermi GBM burst analysis pipeline"
+    )
+
+    parser.add_argument(
+        "-f",
+        "--file",
+        dest="manifest_file",
+        default=None,
+        help="CSV file containing a batch list of bursts to analyze.",
+    )
+
+    return parser.parse_args()
+
 def show_analysis_menu():
     print("\nAnalysis options:")
     for i, (label, _) in enumerate(ANALYSES, start=1):
         print(f" {i}. {label}")
     print(" 0. Quit")
+
+def show_batch_analysis_menu():
+    print("\nBatch analysis options:")
+    print(" 1. Duration calculation")
+    print(" 2. MGF temporal test")
+    print(" 3. Time-integrated spectral fitting")
+    print(" 4. Time-resolved spectral fitting")
+    print(" 5. Light curve plotting")
+    print(" 0. Done selecting analyses")
+
+
+def choose_batch_analyses():
+    selected = []
+
+    while True:
+        if selected:
+            print("\nCurrently selected batch analyses:")
+            for analysis in selected:
+                print(f" - {analysis}")
+
+        show_batch_analysis_menu()
+        choice = input("Choose a batch analysis option: ").strip()
+
+        if choice == "0":
+            break
+
+        elif choice == "1":
+            if "duration" not in selected:
+                selected.append("duration")
+
+        elif choice == "2":
+            if "mgf_temp" not in selected:
+                selected.append("mgf_temp")
+
+        elif choice == "3":
+            if "spectral_time_integrated" not in selected:
+                selected.append("spectral_time_integrated")
+
+        elif choice == "4":
+            if "spectral_time_resolved" not in selected:
+                selected.append("spectral_time_resolved")
+
+        elif choice == "5":
+            if "lightcurve" not in selected:
+                selected.append("lightcurve")
+
+        else:
+            print("Invalid option.")
+
+    return selected    
 
 def show_spectral_time_menu():
     print('\nSpectral fitting options:')
@@ -250,6 +324,53 @@ def run_lightcurve_menu(session):
             print('Invalid option.')
 
 
+def choose_batch_lightcurve_modes():
+    selected = []
+
+    while True:
+        print("\nBatch light curve options:")
+        print(" 1. Light curve")
+        print(" 2. Light curve + background")
+        print(" 3. Light curve + background + Bayesian Blocks")
+        print(" 4. All light curve plots")
+        print(" 0. Done selecting light curve options")
+
+        if selected:
+            print("Currently selected light curve modes:")
+            for mode in selected:
+                print(f" - {mode}")
+
+        choice = input("Choose a light curve option: ").strip()
+
+        if choice == "0":
+            break
+
+        elif choice == "1":
+            if "without_background" not in selected:
+                selected.append("without_background")
+
+        elif choice == "2":
+            if "with_background" not in selected:
+                selected.append("with_background")
+
+        elif choice == "3":
+            if "with_background_and_bb" not in selected:
+                selected.append("with_background_and_bb")
+
+        elif choice == "4":
+            selected = [
+                "without_background",
+                "with_background",
+                "with_background_and_bb",
+            ]
+            break
+
+        else:
+            print("Invalid option.")
+
+    return selected
+
+
 def show_duration_menu():
     print('\nDuration calculation options:')
     print(' 1. T50')
@@ -281,7 +402,369 @@ def run_duration_menu(session):
         else:
             print('Invalid option.')
 
+def choose_batch_duration_modes():
+    selected = []
+
+    while True:
+        print("\nBatch duration options:")
+        print(" 1. T50")
+        print(" 2. T90")
+        print(" 3. T100")
+        print(" 4. All durations")
+        print(" 0. Done selecting duration options")
+
+        if selected:
+            print("Currently selected duration modes:")
+            for mode in selected:
+                print(f" - {mode}")
+
+        choice = input("Choose a duration option: ").strip()
+
+        if choice == "0":
+            break
+
+        elif choice == "1":
+            if "t50" not in selected:
+                selected.append("t50")
+
+        elif choice == "2":
+            if "t90" not in selected:
+                selected.append("t90")
+
+        elif choice == "3":
+            if "t100" not in selected:
+                selected.append("t100")
+
+        elif choice == "4":
+            selected = ["t50", "t90", "t100"]
+            break
+
+        else:
+            print("Invalid option.")
+
+    return selected        
+
+def _safe_column_name(value):
+    value = str(value).strip().lower()
+    value = value.replace(" ", "_")
+    value = value.replace("-", "_")
+    value = value.replace("/", "_")
+    value = value.replace("(", "")
+    value = value.replace(")", "")
+    return value
+
+
+def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
+    if spectral_result is None:
+        return
+
+    batch_row[f"{prefix}_model"] = spectral_result.model_name
+    batch_row[f"{prefix}_statistic"] = spectral_result.statistic_name
+
+    if spectral_result.fitter is not None:
+        batch_row[f"{prefix}_fit_statistic"] = spectral_result.fitter.statistic
+        batch_row[f"{prefix}_dof"] = spectral_result.fitter.dof
+
+    parameters = getattr(spectral_result, "parameters", None)
+
+    if parameters is not None:
+        for parameter in parameters:
+            name = _safe_column_name(parameter.get("name", "unknown"))
+
+            batch_row[f"{prefix}_{name}_value"] = parameter.get("value")
+            batch_row[f"{prefix}_{name}_err_minus"] = parameter.get("err_minus")
+            batch_row[f"{prefix}_{name}_err_plus"] = parameter.get("err_plus")
+            batch_row[f"{prefix}_{name}_confidence_level"] = parameter.get("confidence_level")
+
+    fluence = getattr(spectral_result, "fluence", None)
+
+    if fluence is not None:
+        for key, value in fluence.items():
+            column = f"{prefix}_{_safe_column_name(key)}"
+
+            if isinstance(value, (list, tuple)):
+                for i, item in enumerate(value):
+                    batch_row[f"{column}_{i}"] = item
+            else:
+                batch_row[column] = value    
+
+def run_batch_pipeline(manifest, selected_analyses, batch_options):
+    print("\nPreparing batch pipeline...")
+    print(f"Number of bursts: {len(manifest)}")
+
+    batch_rows = []    
+
+    for row_index, row in manifest.iterrows():
+        trigger_name = row["trigger_name"]
+
+        batch_row = {
+            "trigger_name": trigger_name,
+        }
+
+        if "ra" in manifest.columns:
+            batch_row["input_ra"] = row["ra"]
+
+        if "dec" in manifest.columns:
+            batch_row["input_dec"] = row["dec"]        
+
+        print("\nBatch burst:")
+        print(f" row_index: {row_index}")
+        print(f" trigger_name: {trigger_name}")
+
+        if "ra" in manifest.columns and "dec" in manifest.columns:
+            print(f" input_ra: {row['ra']}")
+            print(f" input_dec: {row['dec']}")
+
+        print(" requested analyses:")
+        for analysis in selected_analyses:
+            print(f"  - {analysis}")
+
+        print(" requested options:")
+        for key, value in batch_options.items():
+            print(f"  - {key}: {value}")
+
+        burst_dir = GRB_name.run_for_trigger(trigger_name)
+
+        print(f" prepared_burst_dir: {burst_dir}")
+
+        if not burst_dir:
+            print(" Could not prepare burst data; skipping this burst.")
+            continue
+
+        prep = data_redux.run(burst_dir)
+        if not prep:
+            print(" Data reduction failed; skipping this burst.")
+            continue
+
+        session = {
+            "prep": prep,
+            "bb_result": None,
+            "bkgd_fit": None,
+            "duration_result": None,
+            "mgf_temp_result": None,
+            "spectral_result": None,
+        }
+
+        print("\nRunning Bayesian Blocks (batch pipeline step)...")
+        session["bb_result"] = BB_analysis.run(session)
+        if session["bb_result"] is None:
+            print(" Bayesian Blocks failed; skipping this burst.")
+            continue
+
+        print("\nRunning background fitting (batch pipeline step)...")
+        session["bkgd_fit"] = bkgd_fit.run(session)
+        if session["bkgd_fit"] is None:
+            print(" Background fitting failed; skipping this burst.")
+            continue
+
+        print(" Batch setup complete for this burst.")    
+
+        if "duration" in selected_analyses:
+            for duration_mode in batch_options.get("duration_modes", []):
+                print(f"\nRunning batch duration calculation: {duration_mode}")
+                session["duration_result"] = t90_analysis.run(
+                    session,
+                    mode=duration_mode,
+                )
+
+                duration_result = session["duration_result"]
+
+                if duration_result is not None:
+                    prefix = duration_result.mode
+                    batch_row[f"{prefix}_duration"] = duration_result.duration
+                    batch_row[f"{prefix}_duration_err"] = duration_result.duration_err
+                    batch_row[f"{prefix}_t_lo"] = duration_result.t_lo
+                    batch_row[f"{prefix}_t_hi"] = duration_result.t_hi
+
+       
+        if "mgf_temp" in selected_analyses:
+            print("\nRunning batch MGF temporal test...")
+            session["mgf_temp_result"] = MGF_temp_test.run(session)
+
+            mgf_result = session["mgf_temp_result"]
+
+            if mgf_result is not None:
+                for key, value in vars(mgf_result).items():
+                    if isinstance(value, (str, int, float, bool)):
+                        batch_row[f"mgf_{key}"] = value
+
+
+        if "spectral_time_integrated" in selected_analyses:
+            spectral_options = batch_options["spectral_time_integrated"]
+
+            print("\nRunning batch time-integrated spectral fitting...")
+            session["spectral_result"] = spectral_fitting.run(
+                session,
+                mode="time_integrated",
+                model=spectral_options["model"],
+                statistic=spectral_options["statistic"],
+            )
+
+            spectral_result = session["spectral_result"]
+
+            if spectral_result is not None:
+                _add_spectral_result_to_batch_row(
+                    batch_row,
+                    "time_integrated",
+                    spectral_result,
+                )
+
+        if "spectral_time_resolved" in selected_analyses:
+            spectral_options = batch_options["spectral_time_resolved"]
+
+            print("\nRunning batch time-resolved spectral fitting...")
+            session["spectral_result"] = spectral_fitting.run(
+                session,
+                mode="time_resolved",
+                interval_mode=spectral_options["interval_mode"],
+                interval_input=spectral_options["interval_input"],
+                model=spectral_options["model"],
+                statistic=spectral_options["statistic"],
+            )
+
+            spectral_result = session["spectral_result"]
+
+            if spectral_result is not None:
+                batch_row["time_resolved_model"] = spectral_options["model"]
+                batch_row["time_resolved_statistic"] = spectral_options["statistic"]
+                batch_row["time_resolved_interval_mode"] = spectral_options["interval_mode"]
+                batch_row["time_resolved_completed"] = True                
+
+        if "lightcurve" in selected_analyses:
+            for lightcurve_mode in batch_options.get("lightcurve_modes", []):
+                print(f"\nRunning batch light curve plot: {lightcurve_mode}")
+                lightcurve_plot.run(
+                    session,
+                    mode=lightcurve_mode,
+                )
+
+                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True                
+
+        batch_rows.append(batch_row)           
+        
+    results = pd.DataFrame(batch_rows)
+
+    print("\nBatch results:")
+    print(results)
+
+    output_dir = Path("OUT_DIR") / "batch_results"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    output_file = output_dir / "batch_results.csv"
+    results.to_csv(output_file, index=False)
+
+    print(f"\nSaved batch results: {output_file}")                     
+
 def main():
+    args = parse_args()
+
+    if args.manifest_file is not None:
+        manifest = load_burst_manifest(args.manifest_file)
+
+        print("Loaded batch burst manifest:")
+        print(manifest)
+        print(manifest.dtypes)
+
+        selected_analyses = choose_batch_analyses()
+
+        if not selected_analyses:
+            print("No batch analyses selected. Exiting.")
+            return 0
+
+        print("Selected batch analyses:")
+        for analysis in selected_analyses:
+            print(f" - {analysis}")
+
+        batch_options = {}
+
+        if "duration" in selected_analyses:
+            duration_modes = choose_batch_duration_modes()
+
+            if not duration_modes:
+                print("Duration was selected, but no duration modes were chosen.")
+                return 0
+
+            batch_options["duration_modes"] = duration_modes
+
+        if "spectral_time_integrated" in selected_analyses:
+            print("\nChoose batch time-integrated spectral model:")
+            spectral_model = choose_spectral_model()
+
+            if spectral_model is None:
+                print("Time-integrated spectral fitting was selected, but no model was chosen.")
+                return 0
+
+            print("\nChoose batch time-integrated spectral statistic:")
+            spectral_statistic = choose_spectral_statistic()
+
+            if spectral_statistic is None:
+                print("Time-integrated spectral fitting was selected, but no statistic was chosen.")
+                return 0
+
+            batch_options["spectral_time_integrated"] = {
+                "model": spectral_model,
+                "statistic": spectral_statistic,
+            }
+
+        if "spectral_time_resolved" in selected_analyses:
+            print("\nChoose batch time-resolved interval mode:")
+            interval_mode = choose_time_resolved_interval_mode()
+
+            if interval_mode is None:
+                print("Time-resolved spectral fitting was selected, but no interval mode was chosen.")
+                return 0
+
+            interval_input = None
+
+            if interval_mode == "user_intervals":
+                interval_input = choose_user_defined_intervals()
+
+                if interval_input is None:
+                    print("Time-resolved spectral fitting was selected, but no user intervals were chosen.")
+                    return 0
+
+            print("\nChoose batch time-resolved spectral model:")
+            spectral_model = choose_spectral_model()
+
+            if spectral_model is None:
+                print("Time-resolved spectral fitting was selected, but no model was chosen.")
+                return 0
+
+            print("\nChoose batch time-resolved spectral statistic:")
+            spectral_statistic = choose_spectral_statistic()
+
+            if spectral_statistic is None:
+                print("Time-resolved spectral fitting was selected, but no statistic was chosen.")
+                return 0
+
+            batch_options["spectral_time_resolved"] = {
+                "interval_mode": interval_mode,
+                "interval_input": interval_input,
+                "model": spectral_model,
+                "statistic": spectral_statistic,
+            }            
+
+        if "lightcurve" in selected_analyses:
+            lightcurve_modes = choose_batch_lightcurve_modes()
+
+            if not lightcurve_modes:
+                print("Light curve plotting was selected, but no light curve modes were chosen.")
+                return 0
+
+            batch_options["lightcurve_modes"] = lightcurve_modes            
+
+        print("Selected batch options:")
+        for key, value in batch_options.items():
+            print(f" - {key}: {value}")
+
+        run_batch_pipeline(
+            manifest,
+            selected_analyses,
+            batch_options,
+        )
+
+        return 0
+    
     burst_dir = GRB_name.run()
     if not burst_dir:
         print("Stopping (could not prepare GRB data).")
