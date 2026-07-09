@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Dict
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -143,6 +144,8 @@ def _plot_duration_cdf(
     duration_label,
     duration,
     duration_err,
+    burst_dir=None,
+    mode=None,
 ):
     plt.figure(figsize=(5, 5))
 
@@ -175,7 +178,24 @@ def _plot_duration_cdf(
     plt.xlim(selected_edges[0], selected_edges[-1])
     plt.legend()
     plt.title(f"{duration_label} CDF")
-    plt.show(block=True)
+
+    fig = plt.gcf()
+    fig.tight_layout()
+
+    if burst_dir is not None and mode is not None:
+        burst_dir = Path(burst_dir)
+        burst_name = burst_dir.parent.name
+
+        outdir = burst_dir.parent / "duration_plots"
+        outdir.mkdir(parents=True, exist_ok=True)
+
+        outfile = outdir / f"{burst_name}_{mode}.png"
+        fig.savefig(outfile, dpi=300)
+        print(f"Saved duration plot: {outfile}")
+    else:
+        print("No burst_dir/mode supplied; duration plot was not saved.")
+
+    plt.close(fig)
 
 
 def _save_duration_timing_config(session, result):
@@ -351,6 +371,8 @@ def run(session, mode: str = "t90") -> DurationResult:
         duration_label,
         duration,
         duration_err,
+        burst_dir=prep.config.burst_dir,
+        mode=mode,
     )
 
     result = DurationResult(

@@ -12,7 +12,7 @@ import matplotlib.ticker as ticker
 
 from gdt.missions.fermi.gbm.tte import GbmTte
 from gdt.missions.fermi.gbm.collection import GbmDetectorCollection
-from gdt.missions.fermi.gbm.response import GbmRsp2
+from gdt.missions.fermi.gbm.response import GbmRsp, GbmRsp2
 
 from gdt.core.plot.model import ModelFit
 from gdt.core.background.fitter import BackgroundFitter
@@ -50,6 +50,7 @@ class SpectralFitResult:
     fitter: Any
     model: Any
     resolved_results: Any = None
+    parameters: Any = None
     fluence: Any = None
 
 
@@ -138,7 +139,7 @@ def _find_tte_and_rsp2_files(burst_dir: Path):
 
         if "_tte_" in name:
             tte_map[det] = f
-        elif name.endswith(".rsp2"):
+        elif name.endswith(".rsp2") or name.endswith(".rsp"):
             rsp2_map[det] = f
 
     common = sorted(set(tte_map) & set(rsp2_map))
@@ -149,10 +150,21 @@ def _load_detector_collections(burst_dir: Path):
     detectors, tte_map, rsp2_map = _find_tte_and_rsp2_files(burst_dir)
 
     if not detectors:
-        raise RuntimeError(f"No matched TTE/RSP2 detector pairs found in {burst_dir}")
+        raise RuntimeError(f"No matched TTE/response detector pairs found in {burst_dir}")
 
     tte_objs = [GbmTte.open(str(tte_map[det])) for det in detectors]
-    rsp2_objs = [GbmRsp2.open(str(rsp2_map[det])) for det in detectors]
+
+    rsp2_objs = []
+    for det in detectors:
+        rsp_path = rsp2_map[det]
+        name = rsp_path.name.lower()
+
+        if name.endswith(".rsp2"):
+            rsp2_objs.append(GbmRsp2.open(str(rsp_path)))
+        elif name.endswith(".rsp"):
+            rsp2_objs.append(GbmRsp.open(str(rsp_path)))
+        else:
+            raise RuntimeError(f"Unsupported response file type: {rsp_path}")
 
     tte_files = GbmDetectorCollection.from_list(tte_objs, names=detectors)
     rsp_files = GbmDetectorCollection.from_list(rsp2_objs, names=detectors)
@@ -614,7 +626,10 @@ def _fit_time_integrated_single_model(
         tte_ts = tte_file.slice_time([cfg.bkg_t0, cfg.bkg_t1])
         tte_phaii = tte_ts.to_phaii(bin_by_time, bb_result.dt, time_ref=0.0)
         phaiis.append(tte_phaii)
-        rsps.append(rsp_file.extract_drm(atime=0.0))
+        if hasattr(rsp_file, "extract_drm"):
+            rsps.append(rsp_file.extract_drm(atime=0.0))
+        else:
+            rsps.append(rsp_file)
 
     files = GbmDetectorCollection.from_list(phaiis, names=detectors)
     rsps = GbmDetectorCollection.from_list(rsps, names=detectors)
@@ -682,13 +697,14 @@ def _fit_time_integrated_single_model(
     )
 
     return SpectralFitResult(
-        mode="time_integrated",
+        mode=analysis_mode,
         model_name=model_name,
         statistic_name=statistic_name,
         src_range=src_range,
         detectors=detectors,
         fitter=fitter,
         model=spectral_model,
+        parameters=parameters,
         fluence=fluence,
     )
 

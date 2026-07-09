@@ -629,6 +629,54 @@ def _intervals_to_yaml(intervals, ndigits=6):
     ]
 
 
+def _yaml_intervals_to_tuples(intervals):
+    if intervals is None:
+        return None
+
+    return [
+        (float(start), float(stop))
+        for start, stop in intervals
+    ]
+
+
+def _load_saved_localization_settings(
+    trigger_directory,
+    timescale,
+    poly_order,
+    channels_selection,
+):
+    timing_config = load_burst_timing_config(trigger_directory)
+
+    if timing_config is None:
+        return None
+
+    localization_config = timing_config.get("localization")
+
+    if not isinstance(localization_config, dict):
+        return None
+
+    saved_source_intervals = _yaml_intervals_to_tuples(
+        localization_config.get("source_intervals")
+    )
+    saved_background_intervals = _yaml_intervals_to_tuples(
+        localization_config.get("background_intervals")
+    )
+
+    if saved_source_intervals is None or saved_background_intervals is None:
+        return None
+
+    return {
+        "source_intervals": saved_source_intervals,
+        "background_intervals": saved_background_intervals,
+        "timescale": float(localization_config.get("timescale", timescale)),
+        "poly_order": int(localization_config.get("poly_order", poly_order)),
+        "channels_selection": localization_config.get(
+            "channels_selection",
+            channels_selection,
+        ),
+    }
+
+
 def _save_localization_timing_config(
     trigger_directory,
     source_intervals,
@@ -715,6 +763,26 @@ def run(
     trigger_directory = Path(trigger_directory)
 
     trigdat = _load_trigdat(trigger_directory)
+
+    saved_localization = _load_saved_localization_settings(
+        trigger_directory,
+        timescale,
+        poly_order,
+        channels_selection,
+    )
+
+    if saved_localization is not None:
+        if source_intervals is None:
+            source_intervals = saved_localization["source_intervals"]
+
+        if background_intervals is None:
+            background_intervals = saved_localization["background_intervals"]
+
+        timescale = saved_localization["timescale"]
+        poly_order = saved_localization["poly_order"]
+        channels_selection = saved_localization["channels_selection"]
+
+        print(f"Loaded localization settings from timing YAML: {burst_timing_config_path(trigger_directory)}")    
 
     if source_intervals is None or background_intervals is None:
         derived_source_intervals, derived_background_intervals = (
