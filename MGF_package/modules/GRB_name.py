@@ -1,12 +1,17 @@
-# import glob
 from pathlib import Path
+
 from gdt.missions.fermi.gbm.finders import TriggerFinder
 from gdt.missions.fermi.gbm.catalogs import BurstCatalog, TriggerCatalog
+
 from modules import localize_trigger
+
 
 NAME = 'grb'
 
+
 def file_exists(burst_dir, det_name=None, file_type="tte"):
+    burst_dir = Path(burst_dir)
+
     if file_type == "trigdat":
         for f in burst_dir.iterdir():
             name = f.name.lower()
@@ -17,37 +22,139 @@ def file_exists(burst_dir, det_name=None, file_type="tte"):
     det_name = det_name.lower()
 
     if file_type == "tte":
-        # Look for any file that contains "_tte_" and the detector token
         for f in burst_dir.iterdir():
             name = f.name.lower()
             if "_tte_" in name and f"_{det_name}_" in name:
                 return True
         return False
 
-    if file_type == "rsp2":
-        # Look for any *.rsp2 file that contains the detector token
+    if file_type in ("rsp", "rsp2", "response"):
         for f in burst_dir.iterdir():
             name = f.name.lower()
-            if name.endswith(".rsp2") and f"_{det_name}_" in name:
+            if (
+                (name.endswith(".rsp2") or name.endswith(".rsp"))
+                and f"_{det_name}_" in name
+            ):
                 return True
         return False
 
-    raise ValueError("file_type must be 'tte', 'rsp2', or 'trigdat'")
+    raise ValueError("file_type must be 'tte', 'rsp', 'rsp2', 'response', or 'trigdat'")
 
 
-def run():
-    user_input = input('Enter GBM Burst ID: ').strip()
+def download_response_file(trig_finder, burst_dir, det_name):
+    """
+    Try to download a response file for one detector.
 
-    # Validate the input format (e.g., "bnYYMMDDfff")
+    Prefer RSP2. If no RSP2 appears, fall back to RSP.
+    """
+    burst_dir = Path(burst_dir)
+    det_name = det_name.lower()
+
+    print(f"Downloading RSP2 for {det_name}...")
+
+    try:
+        trig_finder.get_rsp2(burst_dir, ctime=False, dets=det_name)
+    except Exception as exc:
+        print(f"Could not download RSP2 for {det_name}: {exc}")
+
+    if file_exists(burst_dir, det_name, "response"):
+        return
+
+    print(f"No RSP2 found for {det_name}; trying RSP...")
+
+    if not hasattr(trig_finder, "get_rsp"):
+        print("This TriggerFinder does not provide get_rsp().")
+        return
+
+    try:
+        trig_finder.get_rsp(burst_dir, ctime=False, dets=det_name)
+    except TypeError:
+        try:
+            trig_finder.get_rsp(burst_dir, dets=det_name)
+        except Exception as exc:
+            print(f"Could not download RSP for {det_name}: {exc}")
+    except Exception as exc:
+        print(f"Could not download RSP for {det_name}: {exc}")
+
+
+def ensure_detector_files(trig_finder, burst_dir, selected_detectors, selection_label):
+    """
+    Ensure every selected detector has both TTE and response files.
+
+    This also repairs old burst folders that may contain TTE files but
+    are missing the matching RSP/RSP2 files.
+    """
+    burst_dir = Path(burst_dir)
+
+    selected_detectors = [
+        str(det).strip().lower()
+        for det in selected_detectors
+        if str(det).strip() != ""
+    ]
+
+    selected_detectors = list(dict.fromkeys(selected_detectors))
+
+    if not selected_detectors:
+        raise RuntimeError(f"No detectors selected from {selection_label}.")
+
+    missing_after_download = []
+
+    print(f"\nEnsuring TTE/response files for {selection_label} detector selection...")
+
+    for det_name in selected_detectors:
+        print(f"Detector {det_name} selected from {selection_label}.")
+
+        if not file_exists(burst_dir, det_name, "tte"):
+            print(f"Downloading TTE for {det_name}...")
+            try:
+                trig_finder.get_tte(burst_dir, dets=det_name)
+            except Exception as exc:
+                print(f"Could not download TTE for {det_name}: {exc}")
+        else:
+            print(f"TTE for {det_name} already exists. Skipping.")
+
+        if not file_exists(burst_dir, det_name, "response"):
+            download_response_file(trig_finder, burst_dir, det_name)
+        else:
+            print(f"Response file for {det_name} already exists. Skipping.")
+
+        has_tte = file_exists(burst_dir, det_name, "tte")
+        has_response = file_exists(burst_dir, det_name, "response")
+
+        if not has_tte or not has_response:
+            missing_after_download.append({
+                "detector": det_name,
+                "has_tte": has_tte,
+                "has_response": has_response,
+            })
+
+    if missing_after_download:
+        print("\nMissing detector files after attempted download:")
+        for item in missing_after_download:
+            print(
+                f" {item['detector']}: "
+                f"TTE={item['has_tte']} response={item['has_response']}"
+            )
+
+        raise RuntimeError(
+            "Could not prepare complete TTE/response detector file set."
+        )
+
+
+def run(user_input=None):
+    if user_input is None:
+        user_input = input("Enter GRB name or trigger number: ").strip()
+    else:
+        user_input = str(user_input).strip()
+
     if not user_input.isdigit() or len(user_input) != 9:
         print('Error: input must be 9 digits.')
         return None
-    
-    grb_full_name = f'GRB{user_input}'
-    GBM_id = f'bn{user_input}'  
-    print(f'GRB full name: {grb_full_name}')
 
-    trig_finder = None
+    grb_full_name = f'GRB{user_input}'
+    GBM_id = f'bn{user_input}'
+
+    print(f'GRB full name: {grb_full_name}')
 
     in_burst_catalog = False
     detectors = None
@@ -81,18 +188,16 @@ def run():
         except Exception as e:
             print(f'Error retrieving trigger from Trigger Catalog: {e}')
             return None
-        
+
     try:
         trig_finder = TriggerFinder(user_input)
     except Exception as e:
         print(f'Error accessing HEASARC trigger data directory for {GBM_id}: {e}')
         return None
-    
-    # Create base output directory
+
     base_dir = Path("OUT_DIR")
     base_dir.mkdir(exist_ok=True)
 
-    # Create GRB-specific directory
     burst_dir = base_dir / grb_full_name / 'data'
     burst_dir.mkdir(parents=True, exist_ok=True)
 
@@ -119,56 +224,63 @@ def run():
         )
 
         print('\nPreliminary localization complete.')
+
         selected_detectors = loc_result['selected_detectors']['all_selected']
 
-        print('\nDownloading TTE/RSP2 files for localized detector selection...')
-
-        for det_name in selected_detectors:
-            print(f"Detector {det_name} selected from localization.")
-
-            if not file_exists(burst_dir, det_name, "tte"):
-                trig_finder.get_tte(burst_dir, dets=det_name)
-            else:
-                print(f"TTE for {det_name} already exists. Skipping.")
-
-            if not file_exists(burst_dir, det_name, "rsp2"):
-                trig_finder.get_rsp2(burst_dir, ctime=False, dets=det_name)
-            else:
-                print(f"RSP2 for {det_name} already exists. Skipping.")
+        ensure_detector_files(
+            trig_finder,
+            burst_dir,
+            selected_detectors,
+            selection_label="localization",
+        )
 
         return burst_dir
 
-    # Logic using dectcor mask to determine which detectors were involved in the GRB analysis
-    nai_names = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9', 'na', 'nb']
+    nai_names = [
+        'n0', 'n1', 'n2', 'n3', 'n4', 'n5',
+        'n6', 'n7', 'n8', 'n9', 'na', 'nb',
+    ]
+
+    if detectors is None or len(detectors) < len(nai_names):
+        print(f"Error: invalid Burst Catalog detector mask: {detectors}")
+        return None
+
+    selected_detectors = []
 
     for i, det_name in enumerate(nai_names):
         if detectors[i] == '1':
             print(f"Detector {det_name} was involved in the GRB analysis.")
-            if not file_exists(burst_dir, det_name, "tte"):
-                trig_finder.get_tte(burst_dir, dets=det_name)
-            else:
-                print(f"TTE for {det_name} already exists. Skipping.")
+            selected_detectors.append(det_name)
 
-            if not file_exists(burst_dir, det_name, "rsp2"):
-                trig_finder.get_rsp2(burst_dir, ctime=False, dets=det_name)
-            else:
-                print(f"RSP2 for {det_name} already exists. Skipping.")
-    
     bgo_1 = sum(float(x) for x in detectors[0:6])
-    bgo_2 = sum(float(x) for x in detectors[6:13])
+    bgo_2 = sum(float(x) for x in detectors[6:12])
 
     bgo_det = "b0" if bgo_1 >= bgo_2 else "b1"
 
     print(f"Selected BGO detector: {bgo_det}")
 
-    if not file_exists(burst_dir, bgo_det, "tte"):
-        trig_finder.get_tte(burst_dir, dets=bgo_det)
-    else:
-        print(f"TTE for {bgo_det} already exists. Skipping.")
+    selected_detectors.append(bgo_det)
 
-    if not file_exists(burst_dir, bgo_det, "rsp2"):
-        trig_finder.get_rsp2(burst_dir, ctime=False, dets=bgo_det)
-    else:
-        print(f"RSP2 for {bgo_det} already exists. Skipping.")
+    ensure_detector_files(
+        trig_finder,
+        burst_dir,
+        selected_detectors,
+        selection_label="Burst Catalog detector mask",
+    )
 
     return burst_dir
+
+
+def run_for_trigger(trigger_name):
+    """
+    Batch-mode entry point.
+
+    This lets main.py prepare one burst from a CSV row without prompting
+    the user for a trigger number.
+    """
+    trigger_name = str(trigger_name).strip()
+
+    if trigger_name.startswith("GRB"):
+        trigger_name = trigger_name[3:]
+
+    return run(trigger_name)
