@@ -93,12 +93,8 @@ def _find_detector_files(burst_dir: Path):
     return nai_files, bgo_files
 
 
-def run(burst_dir):
+def configure_preprocess_defaults(burst_dir):
     burst_dir = Path(burst_dir)
-
-    if not burst_dir.exists():
-        print(f"Error: burst_dir not found: {burst_dir}")
-        return None
 
     defaults = load_burst_defaults(burst_dir)
 
@@ -155,10 +151,7 @@ def run(burst_dir):
         bkg_t0=bkg_t0, bkg_t1=bkg_t1,
     )
 
-    if defaults is None:
-        accepted_defaults = {}
-    else:
-        accepted_defaults = defaults
+    accepted_defaults = defaults
 
     accepted_defaults["preprocess"] = {
         "nai": {"emin": cfg.nai_emin, "emax": cfg.nai_emax},
@@ -169,6 +162,47 @@ def run(burst_dir):
 
     save_burst_defaults(cfg.burst_dir, accepted_defaults)
     print(f"Saved burst defaults: {burst_defaults_config_path(cfg.burst_dir)}")
+
+    return cfg
+
+
+def load_preprocess_config(burst_dir):
+    burst_dir = Path(burst_dir)
+
+    defaults = load_burst_defaults(burst_dir)
+
+    if defaults is None or "preprocess" not in defaults:
+        return configure_preprocess_defaults(burst_dir)
+
+    print(f"Loaded burst defaults: {burst_defaults_config_path(burst_dir)}")
+    print("Using saved preprocess inputs from burst defaults YAML.")
+
+    cfg = PreprocessConfig(
+        burst_dir=burst_dir,
+        nai_emin=_get_default(defaults, ["preprocess", "nai", "emin"], 8.0),
+        nai_emax=_get_default(defaults, ["preprocess", "nai", "emax"], 900.0),
+        bgo_emin=_get_default(defaults, ["preprocess", "bgo", "emin"], 200.0),
+        bgo_emax=_get_default(defaults, ["preprocess", "bgo", "emax"], 40000.0),
+        src_t0=_get_default(defaults, ["preprocess", "source_window", "start"], -5.0),
+        src_t1=_get_default(defaults, ["preprocess", "source_window", "stop"], 50.0),
+        bkg_t0=_get_default(defaults, ["preprocess", "background_window", "start"], -200.0),
+        bkg_t1=_get_default(defaults, ["preprocess", "background_window", "stop"], -50.0),
+    )
+
+    return cfg
+
+
+def run(burst_dir):
+    burst_dir = Path(burst_dir)
+
+    if not burst_dir.exists():
+        print(f"Error: burst_dir not found: {burst_dir}")
+        return None
+
+    cfg = load_preprocess_config(burst_dir)
+
+    if cfg is None:
+        return None
     
     # ---- Find detector files that were downloaded ----
     n_detect, b_detect = _find_detector_files(cfg.burst_dir)

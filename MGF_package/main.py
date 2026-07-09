@@ -488,7 +488,44 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
             else:
                 batch_row[column] = value    
 
-def run_batch_pipeline(manifest, selected_analyses, batch_options):
+
+def _batch_burst_dir_from_trigger(trigger_name):
+    trigger_text = str(trigger_name).strip()
+
+    if trigger_text.upper().startswith("GRB"):
+        trigger_text = trigger_text[3:]
+
+    return Path("OUT_DIR") / f"GRB{trigger_text}" / "data"
+
+
+def _preprocess_config_to_yaml_section(cfg):
+    return {
+        "nai": {"emin": cfg.nai_emin, "emax": cfg.nai_emax},
+        "bgo": {"emin": cfg.bgo_emin, "emax": cfg.bgo_emax},
+        "source_window": {"start": cfg.src_t0, "stop": cfg.src_t1},
+        "background_window": {"start": cfg.bkg_t0, "stop": cfg.bkg_t1},
+    }
+
+
+def _save_batch_preprocess_defaults(trigger_name, cfg):
+    burst_dir = _batch_burst_dir_from_trigger(trigger_name)
+
+    defaults = data_redux.load_burst_defaults(burst_dir)
+
+    if defaults is None:
+        defaults = {}
+
+    defaults["preprocess"] = _preprocess_config_to_yaml_section(cfg)
+
+    data_redux.save_burst_defaults(burst_dir, defaults)
+
+    print(
+        "Saved batch preprocess defaults: "
+        f"{data_redux.burst_defaults_config_path(burst_dir)}"
+    )
+
+
+def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preprocess_config=None):
     print("\nPreparing batch pipeline...")
     print(f"Number of bursts: {len(manifest)}")
 
@@ -522,6 +559,12 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options):
         print(" requested options:")
         for key, value in batch_options.items():
             print(f"  - {key}: {value}")
+
+        if batch_preprocess_config is not None:
+            _save_batch_preprocess_defaults(
+                trigger_name,
+                batch_preprocess_config,
+            )
 
         burst_dir = GRB_name.run_for_trigger(trigger_name)
 
@@ -665,6 +708,23 @@ def main():
         print(manifest)
         print(manifest.dtypes)
 
+        first_trigger_name = manifest.iloc[0]["trigger_name"]
+        first_burst_dir = _batch_burst_dir_from_trigger(first_trigger_name)
+
+        print("\nBatch preprocess inputs")
+        print(
+            "These values will be applied to every burst in this batch "
+            "before file download."
+        )
+
+        batch_preprocess_config = data_redux.configure_preprocess_defaults(
+            first_burst_dir
+        )
+
+        if batch_preprocess_config is None:
+            print("Batch preprocess configuration failed. Exiting.")
+            return 1
+
         selected_analyses = choose_batch_analyses()
 
         if not selected_analyses:
@@ -761,6 +821,7 @@ def main():
             manifest,
             selected_analyses,
             batch_options,
+            batch_preprocess_config=batch_preprocess_config,
         )
 
         return 0
