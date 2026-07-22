@@ -2,6 +2,7 @@ from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot
 from pathlib import Path
 
 import argparse
+import traceback
 import pandas as pd
 
 try:
@@ -500,6 +501,7 @@ def _batch_burst_dir_from_trigger(trigger_name):
 
 def _preprocess_config_to_yaml_section(cfg):
     return {
+        "use_bgo": bool(cfg.use_bgo),
         "nai": {"emin": cfg.nai_emin, "emax": cfg.nai_emax},
         "bgo": {"emin": cfg.bgo_emin, "emax": cfg.bgo_emax},
         "source_window": {"start": cfg.src_t0, "stop": cfg.src_t1},
@@ -525,6 +527,71 @@ def _save_batch_preprocess_defaults(trigger_name, cfg):
     )
 
 
+def _write_batch_missing_files_log(error):
+    output_dir = Path("OUT_DIR") / "batch_results"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    output_file = output_dir / "batch_missing_files.txt"
+
+    with output_file.open("a") as f:
+        f.write(f"Burst: {error.burst_name}\n")
+        f.write(f"Data directory: {error.burst_dir}\n")
+        f.write(f"Detector selection source: {error.selection_label}\n")
+        f.write("Missing files:\n")
+
+        for item in error.missing_files:
+            detector = item.get("detector", "unknown")
+            file_type = item.get("file_type", "unknown")
+            f.write(f"  - detector {detector}: {file_type}\n")
+
+        f.write("\n")
+
+    print(f"Wrote missing-file log entry: {output_file}")
+
+
+def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
+    output_dir = Path("OUT_DIR") / "batch_results"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    output_file = output_dir / "batch_analysis_errors.txt"
+
+    with output_file.open("a") as f:
+        f.write(f"Burst: GRB{str(trigger_name).strip().removeprefix('GRB')}\n")
+        f.write(f"Analysis: {analysis_name}\n")
+        f.write(f"Error type: {type(exc).__name__}\n")
+        f.write(f"Error message: {exc}\n")
+        f.write("Traceback:\n")
+        f.write(traceback.format_exc())
+        f.write("\n")
+
+    print(f"Wrote batch analysis error log entry: {output_file}")
+
+    
+def _localization_override_from_batch_row(row):
+    if "ra" not in row.index or "dec" not in row.index:
+        return None
+
+    ra = row["ra"]
+    dec = row["dec"]
+
+    if pd.isna(ra) or pd.isna(dec):
+        return None
+
+    try:
+        ra = float(ra)
+        dec = float(dec)
+    except ValueError:
+        print("Invalid batch RA/Dec values; ignoring CSV localization override.")
+        return None
+
+    return {
+        "ra": ra,
+        "dec": dec,
+        "error_radius": None,
+        "localization_source": "batch CSV RA/Dec",
+    }    
+
+
 def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preprocess_config=None):
     print("\nPreparing batch pipeline...")
     print(f"Number of bursts: {len(manifest)}")
@@ -542,7 +609,14 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
             batch_row["input_ra"] = row["ra"]
 
         if "dec" in manifest.columns:
-            batch_row["input_dec"] = row["dec"]        
+            batch_row["input_dec"] = row["dec"]
+
+        localization_override = _localization_override_from_batch_row(row)
+
+        if localization_override is not None:
+            batch_row["localization_source"] = localization_override["localization_source"]
+            batch_row["localization_ra"] = localization_override["ra"]
+            batch_row["localization_dec"] = localization_override["dec"]
 
         print("\nBatch burst:")
         print(f" row_index: {row_index}")
@@ -551,6 +625,11 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
         if "ra" in manifest.columns and "dec" in manifest.columns:
             print(f" input_ra: {row['ra']}")
             print(f" input_dec: {row['dec']}")
+
+        if localization_override is not None:
+            print(" using batch CSV RA/Dec for detector selection:")
+            print(f"  ra: {localization_override['ra']}")
+            print(f"  dec: {localization_override['dec']}")
 
         print(" requested analyses:")
         for analysis in selected_analyses:
@@ -566,7 +645,20 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
                 batch_preprocess_config,
             )
 
-        burst_dir = GRB_name.run_for_trigger(trigger_name)
+        try:
+            burst_dir = GRB_name.run_for_trigger(
+                trigger_name,
+                localization_override=localization_override,
+                use_bgo=(
+                    batch_preprocess_config.use_bgo
+                    if batch_preprocess_config is not None
+                    else True
+                ),
+            )
+        except GRB_name.MissingDetectorFilesError as exc:
+            _write_batch_missing_files_log(exc)
+            print(" Missing detector files; skipping this burst.")
+            continue
 
         print(f" prepared_burst_dir: {burst_dir}")
 
@@ -676,12 +768,30 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
         if "lightcurve" in selected_analyses:
             for lightcurve_mode in batch_options.get("lightcurve_modes", []):
                 print(f"\nRunning batch light curve plot: {lightcurve_mode}")
-                lightcurve_plot.run(
-                    session,
-                    mode=lightcurve_mode,
-                )
 
-                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True                
+                try:
+                    lightcurve_plot.run(
+                        session,
+                        mode=lightcurve_mode,
+                    )
+                except Exception as exc:
+                    print(
+                        " Light curve plot failed; logging the error "
+                        "and continuing the batch."
+                    )
+                    print(f" Error: {type(exc).__name__}: {exc}")
+
+                    _write_batch_analysis_error_log(
+                        trigger_name,
+                        f"lightcurve_{lightcurve_mode}",
+                        exc,
+                    )
+
+                    batch_row[f"lightcurve_{lightcurve_mode}_created"] = False
+                    batch_row[f"lightcurve_{lightcurve_mode}_error"] = str(exc)
+                    continue
+
+                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True       
 
         batch_rows.append(batch_row)           
         
@@ -826,7 +936,35 @@ def main():
 
         return 0
     
-    burst_dir = GRB_name.run()
+    user_input = input("Enter GRB name or trigger number: ").strip()
+
+    if user_input.upper().startswith("GRB"):
+        user_input = user_input[3:]
+
+    if not user_input.isdigit() or len(user_input) != 9:
+        print("Error: input must be 9 digits.")
+        return 1
+
+    preprocess_burst_dir = _batch_burst_dir_from_trigger(user_input)
+
+    print("\nPreprocess inputs")
+    print(
+        "These values will be saved before file download "
+        "and used during data reduction."
+    )
+
+    preprocess_config = data_redux.configure_preprocess_defaults(
+        preprocess_burst_dir
+    )
+
+    if preprocess_config is None:
+        print("Preprocess configuration failed. Stopping.")
+        return 1
+
+    burst_dir = GRB_name.run(
+        user_input,
+        use_bgo=preprocess_config.use_bgo,
+    )
     if not burst_dir:
         print("Stopping (could not prepare GRB data).")
         return 1
