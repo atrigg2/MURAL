@@ -3,6 +3,7 @@ import glob
 
 import numpy as np
 import astropy.units as u
+from astropy.coordinates import SkyCoord
 from astropy.stats import bayesian_blocks
 
 import matplotlib
@@ -15,6 +16,7 @@ from gdt.core.background.binned import Polynomial
 from gdt.core.background.primitives import BackgroundRates
 from gdt.core.plot.sky import EquatorialPlot
 from gdt.missions.fermi.gbm.trigdat import Trigdat
+from gdt.missions.fermi.gbm.detectors import GbmDetectors
 from gdt.missions.fermi.time import Time
 from gdt.missions.fermi.gbm.localization import Chi2Grid, GbmHealPix
 from gdt.missions.fermi.gbm.localization import hitl_model
@@ -616,6 +618,86 @@ def _select_detectors_from_localization(output, nai_max_angle=60.0):
         'bgo_detector': bgo_detector,
         'bgo_angles': {},
         'all_selected': nai_detectors + [bgo_detector],
+    }
+
+
+def select_detectors_from_radec(
+    trigger_directory,
+    ra,
+    dec,
+    error_radius=None,
+    localization_source="catalog",
+    nai_max_angle=60.0,
+):
+    trigger_directory = Path(trigger_directory)
+
+    trigdat = _load_trigdat(trigger_directory)
+    sc_pos, sc_quat, trigframe, trigtime = _get_spacecraft_info(trigdat)
+
+    source_coord = SkyCoord(
+        ra=float(ra) * u.deg,
+        dec=float(dec) * u.deg,
+        frame="icrs",
+    )
+
+    source_coord_frame = source_coord.transform_to(trigframe)
+
+    nai_detectors = []
+    nai_angles = {}
+
+    for det_name in DET_IDS[:12]:
+        detector = GbmDetectors.from_str(det_name)
+        detector_coord = detector.skycoord(trigframe)
+
+        angle = detector_coord.separation(source_coord_frame).deg
+        angle = float(np.ravel(angle)[0])
+
+        nai_angles[det_name] = angle
+
+        if angle < nai_max_angle:
+            nai_detectors.append(det_name)
+
+    bgo0_side = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5']
+    bgo1_side = ['n6', 'n7', 'n8', 'n9', 'na', 'nb']
+
+    bgo0_count = sum(det in nai_detectors for det in bgo0_side)
+    bgo1_count = sum(det in nai_detectors for det in bgo1_side)
+
+    bgo_detector = 'b0' if bgo0_count >= bgo1_count else 'b1'
+
+    selected_detectors = {
+        'nai_detectors': nai_detectors,
+        'nai_angles': nai_angles,
+        'bgo_detector': bgo_detector,
+        'bgo_angles': {},
+        'all_selected': nai_detectors + [bgo_detector],
+    }
+
+    summary = {
+        'ra': float(ra),
+        'dec': float(dec),
+        'err': float(error_radius) if error_radius is not None else None,
+        'localization_source': localization_source,
+        'nai_max_angle': float(nai_max_angle),
+    }
+
+    print('\nDetector selection from RA/Dec localization:')
+    print(f" RA:       {summary['ra']:.3f} deg")
+    print(f" Dec:      {summary['dec']:.3f} deg")
+
+    if summary['err'] is not None:
+        print(f" Err:      {summary['err']:.3f} deg")
+
+    print(f" Source:   {summary['localization_source']}")
+
+    print('\nSelected detectors from RA/Dec localization:')
+    print(f" NaI: {selected_detectors['nai_detectors']}")
+    print(f" BGO: {selected_detectors['bgo_detector']}")
+
+    return {
+        'summary': summary,
+        'selected_detectors': selected_detectors,
+        'source': localization_source,
     }
 
 

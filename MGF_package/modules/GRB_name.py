@@ -9,6 +9,66 @@ from modules import localize_trigger
 NAME = 'grb'
 
 
+class MissingDetectorFilesError(RuntimeError):
+    def __init__(self, burst_name, burst_dir, selection_label, missing_files):
+        self.burst_name = burst_name
+        self.burst_dir = Path(burst_dir)
+        self.selection_label = selection_label
+        self.missing_files = missing_files
+
+        super().__init__(
+            f"Missing detector files for {burst_name}: {missing_files}"
+        )
+
+
+def _get_trigger_catalog_localization(trigger_table):
+    if len(trigger_table) == 0:
+        return None
+
+    row = trigger_table[0]
+
+    try:
+        ra = float(row["RA"])
+        dec = float(row["DEC"])
+        error_radius = float(row["ERROR_RADIUS"])
+        localization_source = str(row["LOCALIZATION_SOURCE"]).strip()
+    except Exception as exc:
+        print(f"Could not read Trigger Catalog localization columns: {exc}")
+        return None
+
+    if not all(value == value for value in [ra, dec, error_radius]):
+        print("Trigger Catalog localization contains NaN values.")
+        return None
+
+    return {
+        "ra": ra,
+        "dec": dec,
+        "error_radius": error_radius,
+        "localization_source": localization_source,
+    }
+
+
+def _apply_bgo_preference(selected_detectors, use_bgo):
+    selected_detectors = [
+        str(det).strip().lower()
+        for det in selected_detectors
+        if str(det).strip() != ""
+    ]
+
+    if use_bgo:
+        return selected_detectors
+
+    filtered_detectors = [
+        det
+        for det in selected_detectors
+        if det not in ("b0", "b1")
+    ]
+
+    print("BGO data disabled; excluding BGO from detector file preparation.")
+
+    return filtered_detectors
+
+
 def file_exists(burst_dir, det_name=None, file_type="tte"):
     burst_dir = Path(burst_dir)
 
@@ -129,19 +189,43 @@ def ensure_detector_files(trig_finder, burst_dir, selected_detectors, selection_
             })
 
     if missing_after_download:
+        burst_name = burst_dir.parent.name
+        missing_files = []
+
         print("\nMissing detector files after attempted download:")
         for item in missing_after_download:
+            detector = item["detector"]
+            has_tte = item["has_tte"]
+            has_response = item["has_response"]
+
             print(
-                f" {item['detector']}: "
-                f"TTE={item['has_tte']} response={item['has_response']}"
+                f" {detector}: "
+                f"TTE={has_tte} response={has_response}"
             )
 
-        raise RuntimeError(
-            "Could not prepare complete TTE/response detector file set."
+            if not has_tte:
+                print(f"File not found: TTE for detector {detector}")
+                missing_files.append({
+                    "detector": detector,
+                    "file_type": "tte",
+                })
+
+            if not has_response:
+                print(f"File not found: response for detector {detector}")
+                missing_files.append({
+                    "detector": detector,
+                    "file_type": "response",
+                })
+
+        raise MissingDetectorFilesError(
+            burst_name=burst_name,
+            burst_dir=burst_dir,
+            selection_label=selection_label,
+            missing_files=missing_files,
         )
 
 
-def run(user_input=None):
+def run(user_input=None, localization_override=None, use_bgo=True):
     if user_input is None:
         user_input = input("Enter GRB name or trigger number: ").strip()
     else:
@@ -158,6 +242,7 @@ def run(user_input=None):
 
     in_burst_catalog = False
     detectors = None
+    trigger_catalog_localization = None
 
     try:
         burstcat = BurstCatalog()
@@ -176,14 +261,42 @@ def run(user_input=None):
         try:
             trigcat = TriggerCatalog()
             trigger = trigcat.slice('trigger_name', lo=GBM_id, hi=GBM_id)
-            trigger_table = trigger.get_table(columns=['TRIGGER_NAME'])
+            trigger_table = trigger.get_table(
+                columns=[
+                    'TRIGGER_NAME',
+                    'RA',
+                    'DEC',
+                    'ERROR_RADIUS',
+                    'LOCALIZATION_SOURCE',
+                ]
+            )
 
             if len(trigger_table) == 0:
                 print(f'Error: {GBM_id} was not found in the GBM Trigger Catalog.')
                 return None
 
+            trigger_catalog_localization = _get_trigger_catalog_localization(
+                trigger_table
+            )
+
             print(f'Found non-GRB or non-burst-catalog trigger in Trigger Catalog: {trigger}')
-            print('This event will require TRIGDAT localization before detector selection.')
+
+            if localization_override is not None:
+                if trigger_catalog_localization is not None:
+                    print('Trigger Catalog localization is available, but input RA/Dec override will be used.')
+                else:
+                    print('No usable Trigger Catalog localization found; input RA/Dec override will be used.')
+
+            elif trigger_catalog_localization is not None:
+                print('Using Trigger Catalog localization for detector selection:')
+                print(f" RA:     {trigger_catalog_localization['ra']:.3f} deg")
+                print(f" Dec:    {trigger_catalog_localization['dec']:.3f} deg")
+                print(f" Err:    {trigger_catalog_localization['error_radius']:.3f} deg")
+                print(f" Source: {trigger_catalog_localization['localization_source']}")
+
+            else:
+                print('No usable Trigger Catalog localization found.')
+                print('This event will require TRIGDAT localization before detector selection.')
 
         except Exception as e:
             print(f'Error retrieving trigger from Trigger Catalog: {e}')
@@ -209,9 +322,69 @@ def run(user_input=None):
     else:
         print("TRIGDAT file already exists. Skipping.")
 
+    if localization_override is not None:
+        print('\nUsing input RA/Dec localization override for detector selection.')
+
+        loc_result = localize_trigger.select_detectors_from_radec(
+            trigger_directory=burst_dir,
+            ra=localization_override["ra"],
+            dec=localization_override["dec"],
+            error_radius=localization_override.get("error_radius"),
+            localization_source=localization_override.get(
+                "localization_source",
+                "input RA/Dec override",
+            ),
+        )
+
+        selected_detectors = loc_result['selected_detectors']['all_selected']
+        selected_detectors = _apply_bgo_preference(
+            selected_detectors,
+            use_bgo,
+        )
+
+        ensure_detector_files(
+            trig_finder,
+            burst_dir,
+            selected_detectors,
+            selection_label="input RA/Dec override",
+        )
+
+        return burst_dir
+
     if not in_burst_catalog:
         print('\nThis trigger is not in the GBM Burst Catalog.')
-        print('Running TRIGDAT localization with Bayesian Blocks-derived intervals...')
+
+        if trigger_catalog_localization is not None:
+            print('Using Trigger Catalog localization for detector selection.')
+
+            loc_result = localize_trigger.select_detectors_from_radec(
+                trigger_directory=burst_dir,
+                ra=trigger_catalog_localization["ra"],
+                dec=trigger_catalog_localization["dec"],
+                error_radius=trigger_catalog_localization["error_radius"],
+                localization_source=(
+                    "Trigger Catalog: "
+                    f"{trigger_catalog_localization['localization_source']}"
+                ),
+            )
+
+            selected_detectors = loc_result['selected_detectors']['all_selected']
+            selected_detectors = _apply_bgo_preference(
+                selected_detectors,
+                use_bgo,
+            )
+
+            ensure_detector_files(
+                trig_finder,
+                burst_dir,
+                selected_detectors,
+                selection_label="Trigger Catalog localization",
+            )
+
+            return burst_dir
+
+        print('No catalog localization available.')
+        print('Falling back to TRIGDAT localization with Bayesian Blocks-derived intervals...')
 
         loc_result = localize_trigger.run(
             trigger_directory=burst_dir,
@@ -226,12 +399,16 @@ def run(user_input=None):
         print('\nPreliminary localization complete.')
 
         selected_detectors = loc_result['selected_detectors']['all_selected']
+        selected_detectors = _apply_bgo_preference(
+            selected_detectors,
+            use_bgo,
+        )
 
         ensure_detector_files(
             trig_finder,
             burst_dir,
             selected_detectors,
-            selection_label="localization",
+            selection_label="TRIGDAT localization fallback",
         )
 
         return burst_dir
@@ -252,14 +429,16 @@ def run(user_input=None):
             print(f"Detector {det_name} was involved in the GRB analysis.")
             selected_detectors.append(det_name)
 
-    bgo_1 = sum(float(x) for x in detectors[0:6])
-    bgo_2 = sum(float(x) for x in detectors[6:12])
+    if use_bgo:
+        bgo_1 = sum(float(x) for x in detectors[0:6])
+        bgo_2 = sum(float(x) for x in detectors[6:12])
 
-    bgo_det = "b0" if bgo_1 >= bgo_2 else "b1"
+        bgo_det = "b0" if bgo_1 >= bgo_2 else "b1"
 
-    print(f"Selected BGO detector: {bgo_det}")
-
-    selected_detectors.append(bgo_det)
+        print(f"Selected BGO detector: {bgo_det}")
+        selected_detectors.append(bgo_det)
+    else:
+        print("BGO data disabled; no BGO detector will be prepared.")
 
     ensure_detector_files(
         trig_finder,
@@ -271,7 +450,11 @@ def run(user_input=None):
     return burst_dir
 
 
-def run_for_trigger(trigger_name):
+def run_for_trigger(
+    trigger_name,
+    localization_override=None,
+    use_bgo=True,
+):
     """
     Batch-mode entry point.
 
@@ -283,4 +466,8 @@ def run_for_trigger(trigger_name):
     if trigger_name.startswith("GRB"):
         trigger_name = trigger_name[3:]
 
-    return run(trigger_name)
+    return run(
+        trigger_name,
+        localization_override=localization_override,
+        use_bgo=use_bgo,
+    )

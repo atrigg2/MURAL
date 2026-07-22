@@ -69,7 +69,7 @@ class SpectralFitterPstat(SpectralFitter):
 
 def pstat(obs_counts, mod_rates, exposure, back_rates):
     """
-    Likelihood for Poisson source + known background.
+    Likelihood for Poisson source + known background.fitter
     """
     mask = (obs_counts > 0) & ((mod_rates + back_rates) > 0.0)
     stat = np.zeros_like(obs_counts, dtype=float)
@@ -146,15 +146,29 @@ def _find_tte_and_rsp2_files(burst_dir: Path):
     return common, tte_map, rsp2_map
 
 
-def _load_detector_collections(burst_dir: Path):
+def _load_detector_collections(burst_dir: Path, use_bgo: bool = True):
     detectors, tte_map, rsp2_map = _find_tte_and_rsp2_files(burst_dir)
 
-    if not detectors:
-        raise RuntimeError(f"No matched TTE/response detector pairs found in {burst_dir}")
+    if not use_bgo:
+        detectors = [
+            det
+            for det in detectors
+            if det not in ("b0", "b1")
+        ]
+        print("BGO data disabled; excluding BGO detector files from spectral fitting.")
 
-    tte_objs = [GbmTte.open(str(tte_map[det])) for det in detectors]
+    if not detectors:
+        raise RuntimeError(
+            f"No matched TTE/response detector pairs found in {burst_dir}"
+        )
+
+    tte_objs = [
+        GbmTte.open(str(tte_map[det]))
+        for det in detectors
+    ]
 
     rsp2_objs = []
+
     for det in detectors:
         rsp_path = rsp2_map[det]
         name = rsp_path.name.lower()
@@ -166,8 +180,14 @@ def _load_detector_collections(burst_dir: Path):
         else:
             raise RuntimeError(f"Unsupported response file type: {rsp_path}")
 
-    tte_files = GbmDetectorCollection.from_list(tte_objs, names=detectors)
-    rsp_files = GbmDetectorCollection.from_list(rsp2_objs, names=detectors)
+    tte_files = GbmDetectorCollection.from_list(
+        tte_objs,
+        names=detectors,
+    )
+    rsp_files = GbmDetectorCollection.from_list(
+        rsp2_objs,
+        names=detectors,
+    )
 
     return detectors, tte_files, rsp_files
 
@@ -197,8 +217,8 @@ def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_
 
     modelplot = ModelFit(fitter=fitter, interactive=True)
 
-    modelplot.ax.set_ylim(1e-4, 1e2)
-    modelplot.ax.set_xlim(0, 2000)
+    # modelplot.ax.set_ylim(1e-4, 1e2)
+    # modelplot.ax.set_xlim(0, 2000)
 
     modelplot.ax.set_ylabel('Rate [counts s$^{-1}$ keV$^{-1}$]', fontsize=14)
     modelplot.ax.yaxis.set_major_locator(ticker.LogLocator(base=10, numticks=4))
@@ -499,7 +519,7 @@ def _save_spectral_fit_config(
         "analysis_mode": analysis_mode,
         "model": model_name,
         "statistic": statistic_name,
-        "method": "Nelder-Mead",
+        "method": "TNC",
         "maxiter": 10000,
         "source_interval": _range_to_yaml(src_range),
         "background_intervals": [
@@ -609,12 +629,15 @@ def _fit_time_integrated_single_model(
 
     if src_range is None:
         src_range = _time_integrated_interval_from_bb(session)
-    detectors, tte_files, rsp_files = _load_detector_collections(burst_dir)
+    detectors, tte_files, rsp_files = _load_detector_collections(
+        burst_dir,
+        use_bgo=cfg.use_bgo,
+    )
 
     print("Time-integrated spectral analysis")
     print(f"Model:     {model_name}")
     print(f"Statistic: {statistic_name}")
-    print("Method:    Nelder-Mead")
+    print("Method:    TNC")
     print(f"Interval:  ({src_range[0]:.6f}, {src_range[1]:.6f})")
     print(f"Detectors: {', '.join(detectors)}")
 
@@ -655,7 +678,7 @@ def _fit_time_integrated_single_model(
         phas,
         bkgds.to_list(),
         rsps.to_list(),
-        method='Nelder-Mead',
+        method='TNC',
     )
     fitter.fit(spectral_model, options={'maxiter': 10000})
 
@@ -676,10 +699,16 @@ def _fit_time_integrated_single_model(
         confidence_level=0.9,
     )
 
+    fluence_emax = (
+        cfg.bgo_emax
+        if cfg.use_bgo
+        else cfg.nai_emax
+    )
+
     fluence = _print_fluence(
         fitter,
         src_range,
-        energy_range=(cfg.nai_emin, cfg.bgo_emax),
+        energy_range=(cfg.nai_emin, fluence_emax),
         confidence_level=0.9,
     )
 

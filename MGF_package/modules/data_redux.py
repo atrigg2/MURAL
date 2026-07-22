@@ -2,7 +2,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, List, Any
 
-# If you use gdt for TTE:
 from gdt.missions.fermi.gbm.tte import GbmTte
 
 import re
@@ -25,6 +24,9 @@ except ImportError:
 @dataclass
 class PreprocessConfig:
     burst_dir: Path
+
+    # Detector usage
+    use_bgo: bool
 
     # Energy cuts (keV)
     nai_emin: float
@@ -52,6 +54,24 @@ def _prompt_float(prompt: str, default: float) -> float:
     if raw == "":
         return float(default)
     return float(raw)
+
+
+def _prompt_yes_no(prompt: str, default: bool) -> bool:
+    default_text = "yes" if default else "no"
+
+    while True:
+        raw = input(f"{prompt} [{default_text}]: ").strip().lower()
+
+        if raw == "":
+            return bool(default)
+
+        if raw in ("y", "yes", "true", "1"):
+            return True
+
+        if raw in ("n", "no", "false", "0"):
+            return False
+
+        print("Please enter yes or no.")
 
 
 def _get_default(config, keys, fallback):
@@ -106,6 +126,11 @@ def configure_preprocess_defaults(burst_dir):
 
     print("\nPreprocess inputs (press Enter to accept defaults)")
     try:
+        use_bgo = _prompt_yes_no(
+            "Use BGO data",
+            _get_default(defaults, ["preprocess", "use_bgo"], True),
+        )
+
         nai_emin = _prompt_float(
             "NaI Emin (keV)",
             _get_default(defaults, ["preprocess", "nai", "emin"], 8.0),
@@ -114,14 +139,20 @@ def configure_preprocess_defaults(burst_dir):
             "NaI Emax (keV)",
             _get_default(defaults, ["preprocess", "nai", "emax"], 900.0),
         )
-        bgo_emin = _prompt_float(
-            "BGO Emin (keV)",
-            _get_default(defaults, ["preprocess", "bgo", "emin"], 200.0),
-        )
-        bgo_emax = _prompt_float(
-            "BGO Emax (keV)",
-            _get_default(defaults, ["preprocess", "bgo", "emax"], 40000.0),
-        )
+
+        if use_bgo:
+            bgo_emin = _prompt_float(
+                "BGO Emin (keV)",
+                _get_default(defaults, ["preprocess", "bgo", "emin"], 200.0),
+            )
+            bgo_emax = _prompt_float(
+                "BGO Emax (keV)",
+                _get_default(defaults, ["preprocess", "bgo", "emax"], 40000.0),
+            )
+        else:
+            bgo_emin = _get_default(defaults, ["preprocess", "bgo", "emin"], 200.0)
+            bgo_emax = _get_default(defaults, ["preprocess", "bgo", "emax"], 40000.0)
+            print("BGO data disabled; BGO energy range prompts skipped.")
 
         src_t0 = _prompt_float(
             "Source window start (s)",
@@ -143,8 +174,17 @@ def configure_preprocess_defaults(burst_dir):
         print("Error: please enter numbers only for these fields.")
         return None
 
+    if nai_emax <= nai_emin:
+        print("Error: NaI Emax must be greater than NaI Emin.")
+        return None
+
+    if use_bgo and bgo_emax <= bgo_emin:
+        print("Error: BGO Emax must be greater than BGO Emin when BGO is enabled.")
+        return None
+
     cfg = PreprocessConfig(
         burst_dir=burst_dir,
+        use_bgo=use_bgo,
         nai_emin=nai_emin, nai_emax=nai_emax,
         bgo_emin=bgo_emin, bgo_emax=bgo_emax,
         src_t0=src_t0, src_t1=src_t1,
@@ -154,6 +194,7 @@ def configure_preprocess_defaults(burst_dir):
     accepted_defaults = defaults
 
     accepted_defaults["preprocess"] = {
+        "use_bgo": bool(cfg.use_bgo),
         "nai": {"emin": cfg.nai_emin, "emax": cfg.nai_emax},
         "bgo": {"emin": cfg.bgo_emin, "emax": cfg.bgo_emax},
         "source_window": {"start": cfg.src_t0, "stop": cfg.src_t1},
@@ -179,6 +220,7 @@ def load_preprocess_config(burst_dir):
 
     cfg = PreprocessConfig(
         burst_dir=burst_dir,
+        use_bgo=bool(_get_default(defaults, ["preprocess", "use_bgo"], True)),
         nai_emin=_get_default(defaults, ["preprocess", "nai", "emin"], 8.0),
         nai_emax=_get_default(defaults, ["preprocess", "nai", "emax"], 900.0),
         bgo_emin=_get_default(defaults, ["preprocess", "bgo", "emin"], 200.0),
@@ -213,10 +255,15 @@ def run(burst_dir):
         return None
 
     print(f"\nFound {len(n_detect)} NaI TTE files.")
-    if b_detect:
-        print(f"Found {len(b_detect)} BGO TTE file(s).")
+
+    if cfg.use_bgo:
+        if b_detect:
+            print(f"Found {len(b_detect)} BGO TTE file(s).")
+        else:
+            print("Found 0 BGO TTE files (continuing without BGO).")
     else:
-        print("Found 0 BGO TTE files (continuing without BGO).")
+        print("BGO data disabled by preprocess configuration.")
+        b_detect = []
 
     # ---- Apply time/energy slices, store backgrounds separately, merge source data ----
     bkgd_list = []      # NaI backgrounds kept separate
@@ -239,7 +286,7 @@ def run(burst_dir):
         merge.append(tte_src)
 
     # Optional BGO
-    if b_detect:
+    if cfg.use_bgo and b_detect:
         tte_b = GbmTte.open(str(b_detect[0]))
 
         # background slice stored separately
