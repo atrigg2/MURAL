@@ -1,3 +1,15 @@
+"""Calculate T50, T90, and T100 durations from fine-bin light curves.
+
+This module uses Bayesian Blocks to define the detected burst interval, then
+measures cumulative-count duration quantities from the original fine
+light-curve bins within that interval. T50 and T90 are determined from the
+25--75% and 5--95% cumulative-count crossings, respectively, while T100 spans
+the full selected fine-bin interval.
+
+Statistical duration uncertainties are estimated from upper and lower
+cumulative-count curves using the observed Poisson count uncertainties.
+"""
+
 from dataclasses import dataclass
 from typing import Dict
 from pathlib import Path
@@ -24,6 +36,29 @@ except ImportError:
 
 @dataclass
 class DurationResult:
+
+    """Store duration measurements and cumulative-count diagnostics.
+
+    Attributes:
+        mode (str): Duration mode, such as ``"t50"``, ``"t90"``, or ``"t100"``.
+        duration (float): Measured duration in seconds.
+        duration_err (float): Statistical uncertainty on the duration in seconds.
+        frac_lo (float): Lower cumulative-count fraction defining the duration.
+        frac_hi (float): Upper cumulative-count fraction defining the duration.
+        t_lo (float): Time of the lower cumulative-count crossing in seconds.
+        t_hi (float): Time of the upper cumulative-count crossing in seconds.
+        t_lo_err (float): Statistical uncertainty on the lower crossing time.
+        t_hi_err (float): Statistical uncertainty on the upper crossing time.
+        burst_tstart (float): Start of the Bayesian-Block-defined burst interval.
+        burst_tstop (float): Stop of the Bayesian-Block-defined burst interval.
+        selected_edges: Fine-bin edges used for the duration calculation.
+        selected_counts: Observed counts in the selected fine bins.
+        selected_errors: Statistical count uncertainties for the selected bins.
+        cdf_edges: Cumulative-count fractions evaluated at selected bin edges.
+        cdf_upper: Upper statistical cumulative-fraction curve.
+        cdf_lower: Lower statistical cumulative-fraction curve.
+    """
+
     mode: str
     duration: float
     duration_err: float
@@ -43,66 +78,19 @@ class DurationResult:
     cdf_lower: np.ndarray
 
 
-def robust_txx(
-    bin_edges,
-    total_counts,
-    count_errors,
-    frac_lo,
-    frac_hi
-):
-    """
-    Robust BAT-style duration and uncertainty.
-    Guaranteed to never return NaNs.
-    """
-    bin_edges = np.asarray(bin_edges, dtype=float)
-    total_counts = np.asarray(total_counts, dtype=float)
-    count_errors = np.asarray(count_errors, dtype=float)
-
-    cum_tot = np.cumsum(total_counts)
-    total = cum_tot[-1]
-
-    if total <= 0:
-        width = bin_edges[-1] - bin_edges[0]
-        return 0.0, width
-
-    f = cum_tot / total
-
-    def find_crossing(fvals, edges, level):
-        idx = np.searchsorted(fvals, level)
-        idx = np.clip(idx, 1, len(fvals) - 1)
-
-        f0, f1 = fvals[idx - 1], fvals[idx]
-        t0, t1 = edges[idx], edges[idx + 1]
-
-        if f1 == f0:
-            return 0.5 * (t0 + t1)
-
-        return t0 + (level - f0) * (t1 - t0) / (f1 - f0)
-
-    t_lo = find_crossing(f, bin_edges, frac_lo)
-    t_hi = find_crossing(f, bin_edges, frac_hi)
-    duration = max(t_hi - t_lo, 0.0)
-
-    FRMS = np.sqrt(np.sum((count_errors / total) ** 2))
-    f_upper = np.clip(f + FRMS, 0.0, 1.0)
-    f_lower = np.clip(f - FRMS, 0.0, 1.0)
-
-    t_lo_u = find_crossing(f_upper, bin_edges, frac_lo)
-    t_lo_l = find_crossing(f_lower, bin_edges, frac_lo)
-    t_hi_u = find_crossing(f_upper, bin_edges, frac_hi)
-    t_hi_l = find_crossing(f_lower, bin_edges, frac_hi)
-
-    e_lo = abs(t_lo_u - t_lo_l) / 2.0
-    e_hi = abs(t_hi_u - t_hi_l) / 2.0
-    duration_err = np.sqrt(e_lo ** 2 + e_hi ** 2)
-
-    if not np.isfinite(duration_err):
-        duration_err = bin_edges[-1] - bin_edges[0]
-
-    return duration, duration_err
-
-
 def _crossing_time(fvals, edges, level):
+
+    """Interpolate the time at which a cumulative fraction reaches a level.
+
+    Args:
+        fvals: Monotonic cumulative-fraction values evaluated at bin edges.
+        edges: Time-bin edges corresponding to the cumulative fractions.
+        level (float): Target cumulative fraction.
+
+    Returns:
+        float: Interpolated crossing time in seconds.
+    """
+
     idx = np.searchsorted(fvals, level)
     idx = np.clip(idx, 1, len(fvals) - 1)
 
@@ -116,6 +104,19 @@ def _crossing_time(fvals, edges, level):
 
 
 def _mode_config(mode: str) -> Dict[str, float]:
+
+    """Return the cumulative-fraction definition for a duration mode.
+
+    Args:
+        mode (str): Duration mode, one of ``"t50"``, ``"t90"``, or ``"t100"``.
+
+    Returns:
+        dict: Lower and upper cumulative fractions and a display label.
+
+    Raises:
+        ValueError: If the requested duration mode is unsupported.
+    """
+
     mode = mode.lower()
 
     if mode == "t50":
@@ -147,6 +148,30 @@ def _plot_duration_cdf(
     burst_dir=None,
     mode=None,
 ):
+
+    """Plot the cumulative-count duration measurement and uncertainty.
+
+    Args:
+        selected_edges: Fine-bin time edges used for the duration analysis.
+        cdf_edges: Cumulative-count fractions at the selected bin edges.
+        cdf_upper: Upper statistical cumulative-fraction curve.
+        cdf_lower: Lower statistical cumulative-fraction curve.
+        frac_lo (float): Lower cumulative fraction defining the duration.
+        frac_hi (float): Upper cumulative fraction defining the duration.
+        t_lo (float): Lower duration crossing time in seconds.
+        t_hi (float): Upper duration crossing time in seconds.
+        t_lo_l (float): Lower bound on the lower crossing time.
+        t_lo_u (float): Upper bound on the lower crossing time.
+        t_hi_l (float): Lower bound on the upper crossing time.
+        t_hi_u (float): Upper bound on the upper crossing time.
+        duration_label (str): Display label such as ``"T50"`` or ``"T90"``.
+        duration (float): Measured duration in seconds.
+        duration_err (float): Statistical duration uncertainty in seconds.
+        burst_dir (str or pathlib.Path, optional): Burst-data directory used
+            to determine the plot output location.
+        mode (str, optional): Duration mode used in the output filename.
+    """
+
     plt.figure(figsize=(5, 5))
 
     plt.step(selected_edges, cdf_edges, where="post", color="k", lw=2, label="CDF")
@@ -199,6 +224,15 @@ def _plot_duration_cdf(
 
 
 def _save_duration_timing_config(session, result):
+
+    """Save a duration result to the burst timing configuration.
+
+    Args:
+        session (dict): Shared analysis state containing the preprocessing
+            result and burst-data location.
+        result (DurationResult): Completed duration measurement to persist.
+    """
+
     prep = session["prep"]
     burst_dir = prep.config.burst_dir
 
@@ -239,6 +273,29 @@ def _save_duration_timing_config(session, result):
 
 
 def run(session, mode: str = "t90") -> DurationResult:
+
+    """Calculate a T50, T90, or T100 burst duration.
+
+    Bayesian Blocks define the detected burst interval, while the duration
+    measurement itself uses the original fine light-curve bins within that
+    interval.
+
+    Args:
+        session (dict): Shared analysis state containing preprocessing and
+            Bayesian-Blocks results.
+        mode (str): Duration mode, one of ``"t50"``, ``"t90"``, or ``"t100"``.
+
+    Returns:
+        DurationResult: Duration measurement, statistical uncertainty,
+            cumulative-count diagnostics, and selected fine-bin data.
+
+    Raises:
+        ValueError: If required session products are missing or the requested
+            duration mode is unsupported.
+        RuntimeError: If the Bayesian-Block interval is insufficient, no valid
+            fine bins are selected, or the selected counts are non-positive.
+    """
+
     prep = session["prep"]
     bb_result = session["bb_result"]
 
@@ -254,68 +311,71 @@ def run(session, mode: str = "t90") -> DurationResult:
     duration_label = mode_cfg["label"]
 
     tte_merge = prep.merged_tte
+
+    # Rebin the merged TTE events at the same fine base resolution used by the
+    # Bayesian-Blocks analysis; the block edges define the interval, not the
+    # time resolution of the cumulative duration measurement.
     phaii = tte_merge.to_phaii(bin_by_time, bb_result.dt, time_ref=0.0)
     edges = np.asarray(bb_result.edges, dtype=float)
 
     if len(edges) < 4:
         raise RuntimeError("Insufficient Bayesian blocks for duration analysis")
 
+    # Treat the first and last Bayesian Blocks as background-dominated,
+    # so the interior block edges define the detected burst interval.
     burst_tstart = edges[1]
     burst_tstop = edges[-2]
 
-    bb_counts = []
-    bb_widths = []
-
-    for i in range(len(edges) - 1):
-        lc = phaii.to_lightcurve(time_range=(edges[i], edges[i + 1]))
-        bb_counts.append(np.sum(lc.counts))
-        bb_widths.append(np.sum(lc.exposure))
-
-    bb_counts = np.asarray(bb_counts, dtype=float)
-    bb_widths = np.asarray(bb_widths, dtype=float)
-
-    if np.any(bb_widths <= 0):
-        raise RuntimeError("One or more Bayesian Block bins have non-positive exposure.")
-
-    bkg_rate_1 = bb_counts[0] / bb_widths[0]
-    bkg_rate_2 = bb_counts[-1] / bb_widths[-1]
-
-    bb_centers = 0.5 * (edges[:-1] + edges[1:])
-    bkg_rates = np.interp(
-        bb_centers,
-        [bb_centers[0], bb_centers[-1]],
-        [bkg_rate_1, bkg_rate_2]
+    # Exclude the first and last Bayesian Blocks when defining the detected
+    # burst interval, following the adopted battblocks-style interval convention.
+    fine_lc = phaii.to_lightcurve(
+        time_range=(burst_tstart, burst_tstop)
     )
 
-    bkg_counts = bkg_rates * bb_widths
+    fine_lo = np.asarray(fine_lc.lo_edges, dtype=float)
+    fine_hi = np.asarray(fine_lc.hi_edges, dtype=float)
+    fine_counts = np.asarray(
+        fine_lc.counts,
+        dtype=float,
+    ).reshape(-1)
+    fine_exposure = np.asarray(
+        fine_lc.exposure,
+        dtype=float,
+    ).reshape(-1)
 
-    # Preserve your current behavior:
-    total_counts = bb_counts
-    count_errors = np.sqrt(bb_counts + bkg_counts)
+    # Restrict the duration calculation to complete, positive-exposure fine bins
+    # that lie wholly inside the Bayesian-Block-defined burst interval.
+    fine_mask = (
+        (fine_lo >= burst_tstart)
+        & (fine_hi <= burst_tstop)
+        & (fine_exposure > 0)
+    )
 
-    mask = (edges[:-1] >= burst_tstart) & (edges[1:] <= burst_tstop)
-    selected_idx = np.where(mask)[0]
-
-    if len(selected_idx) == 0:
-        raise RuntimeError("No Bayesian Blocks selected inside burst interval.")
-
-    selected_edges = edges[selected_idx[0]: selected_idx[-1] + 2]
-    selected_counts = total_counts[mask]
-    selected_errors = count_errors[mask]
-
-    if mode == "t100":
-        duration = float(burst_tstop - burst_tstart)
-        duration_err = 0.0
-    else:
-        duration, duration_err = robust_txx(
-            selected_edges,
-            selected_counts,
-            selected_errors,
-            frac_lo,
-            frac_hi,
+    if not np.any(fine_mask):
+        raise RuntimeError(
+            "No fine light-curve bins selected inside "
+            "the burst interval."
         )
 
-    cum_counts = np.cumsum(selected_counts)
+    selected_lo = fine_lo[fine_mask]
+    selected_hi = fine_hi[fine_mask]
+    selected_counts = fine_counts[fine_mask]
+
+    # Reconstruct a contiguous edge array from the selected fine-bin lower
+    # boundary followed by each selected bin's upper boundary.
+    selected_edges = np.concatenate(
+        ([selected_lo[0]], selected_hi)
+    )
+
+    # For battblocks-style bkgsub=NO Poisson data, the observed counts already
+    # include source and background, so their uncertainty is sqrt(counts).
+    selected_errors = np.sqrt(
+        np.clip(
+            selected_counts,
+            0.0,
+            None,
+        )
+    )
 
     cum_counts = np.cumsum(selected_counts)
     total = cum_counts[-1]
@@ -326,14 +386,21 @@ def run(session, mode: str = "t90") -> DurationResult:
     cdf = cum_counts / total
     cdf_edges = np.concatenate([[0.0], cdf])
 
+    # Construct upper and lower cumulative-fraction curves using the combined
+    # fractional RMS count uncertainty across the selected fine bins.
     FRMS = np.sqrt(np.sum((selected_errors / total) ** 2))
     cdf_upper = np.clip(cdf_edges + FRMS, 0.0, 1.0)
     cdf_lower = np.clip(cdf_edges - FRMS, 0.0, 1.0)
 
     if mode == "t100":
-        t_lo = float(burst_tstart)
-        t_hi = float(burst_tstop)
 
+        # T100 spans the full set of fine bins selected inside the
+        # Bayesian-Block-defined burst interval.
+        t_lo = float(selected_edges[0])
+        t_hi = float(selected_edges[-1])
+
+        # T100 is defined by the full selected fine-bin interval rather than
+        # fractional-count crossings, so no crossing-time uncertainty is assigned.
         t_lo_u = t_lo
         t_lo_l = t_lo
         t_hi_u = t_hi
@@ -345,6 +412,8 @@ def run(session, mode: str = "t90") -> DurationResult:
         t_lo = _crossing_time(cdf_edges, selected_edges, frac_lo)
         t_hi = _crossing_time(cdf_edges, selected_edges, frac_hi)
 
+        # Estimate each crossing-time uncertainty from half the separation
+        # between the upper- and lower-CDF crossing times.
         t_lo_u = _crossing_time(cdf_upper, selected_edges, frac_lo)
         t_lo_l = _crossing_time(cdf_lower, selected_edges, frac_lo)
         t_hi_u = _crossing_time(cdf_upper, selected_edges, frac_hi)
@@ -352,6 +421,13 @@ def run(session, mode: str = "t90") -> DurationResult:
 
         t_lo_err = abs(t_lo_u - t_lo_l) / 2.0
         t_hi_err = abs(t_hi_u - t_hi_l) / 2.0
+
+    # Combine the independent lower- and upper-crossing uncertainties in
+    # quadrature to obtain the statistical uncertainty on the duration.
+    duration = max(t_hi - t_lo, 0.0)
+    duration_err = np.sqrt(
+        t_lo_err ** 2 + t_hi_err ** 2
+    )
 
     print(f"{duration_label} = {duration:.6f} ± {duration_err:.6f} s")
 
