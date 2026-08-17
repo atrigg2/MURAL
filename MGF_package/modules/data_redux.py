@@ -1,3 +1,10 @@
+"""Configure and apply preprocessing to Fermi GBM TTE data.
+
+This module loads or interactively defines detector, energy, and time-window
+settings; identifies available NaI and BGO TTE files; slices source and
+background data; and returns the prepared products used by later analyses.
+"""
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, List, Any
@@ -23,6 +30,22 @@ except ImportError:
 
 @dataclass
 class PreprocessConfig:
+
+    """Preprocessing settings for one burst dataset.
+
+    Attributes:
+        burst_dir (pathlib.Path): Directory containing the burst TTE files.
+        use_bgo (bool): Whether available BGO data should be included.
+        nai_emin (float): NaI lower energy bound in keV.
+        nai_emax (float): NaI upper energy bound in keV.
+        bgo_emin (float): BGO lower energy bound in keV.
+        bgo_emax (float): BGO upper energy bound in keV.
+        src_t0 (float): Source-window start in seconds relative to trigger.
+        src_t1 (float): Source-window stop in seconds relative to trigger.
+        bkg_t0 (float): Background-window start in seconds relative to trigger.
+        bkg_t1 (float): Background-window stop in seconds relative to trigger.
+    """
+
     burst_dir: Path
 
     # Detector usage
@@ -43,6 +66,19 @@ class PreprocessConfig:
 
 @dataclass
 class PreprocessResult:
+
+    """Prepared TTE products passed to downstream analyses.
+
+    Attributes:
+        config (PreprocessConfig): Preprocessing settings used for the burst.
+        merged_tte: Source-sliced NaI and optional BGO TTE data merged into one
+            event stream.
+        nai_backgrounds (list): Background-sliced NaI TTE objects, retained
+            separately by detector.
+        bgo_background: Background-sliced BGO TTE object, or ``None`` when BGO
+            data are disabled or unavailable.
+    """
+
     config: PreprocessConfig
     merged_tte: Any                 # merged source-sliced TTE
     nai_backgrounds: List[Any]      # NaI background-sliced TTEs (kept separate)
@@ -50,6 +86,20 @@ class PreprocessResult:
 
 
 def _prompt_float(prompt: str, default: float) -> float:
+
+    """Prompt for a floating-point value with a default.
+
+    Args:
+        prompt (str): Text displayed to the user.
+        default (float): Value returned when the user submits an empty input.
+
+    Returns:
+        float: The entered value or the supplied default.
+
+    Raises:
+        ValueError: If the entered text cannot be converted to ``float``.
+    """
+
     raw = input(f"{prompt} [{default}]: ").strip()
     if raw == "":
         return float(default)
@@ -57,6 +107,17 @@ def _prompt_float(prompt: str, default: float) -> float:
 
 
 def _prompt_yes_no(prompt: str, default: bool) -> bool:
+
+    """Prompt for a yes-or-no response with a default.
+
+    Args:
+        prompt (str): Text displayed to the user.
+        default (bool): Value returned when the user submits an empty input.
+
+    Returns:
+        bool: Parsed user response or the supplied default.
+    """
+
     default_text = "yes" if default else "no"
 
     while True:
@@ -75,6 +136,19 @@ def _prompt_yes_no(prompt: str, default: bool) -> bool:
 
 
 def _get_default(config, keys, fallback):
+
+    """Retrieve a nested configuration value with a fallback.
+
+    Args:
+        config (dict): Configuration mapping to search.
+        keys: Ordered keys describing the nested lookup path.
+        fallback: Value returned when the path is missing or resolves to
+            ``None``.
+
+    Returns:
+        The configured value when available; otherwise ``fallback``.
+    """
+
     value = config
 
     for key in keys:
@@ -90,6 +164,17 @@ def _get_default(config, keys, fallback):
 
 
 def _find_detector_files(burst_dir: Path):
+
+    """Find NaI and BGO TTE files in a burst directory.
+
+    Args:
+        burst_dir (pathlib.Path): Directory containing downloaded GBM files.
+
+    Returns:
+        tuple[list[pathlib.Path], list[pathlib.Path]]: Sorted NaI and BGO TTE
+            file paths.
+    """
+
     files = sorted(burst_dir.glob("*"))
 
     nai_files = []
@@ -114,6 +199,18 @@ def _find_detector_files(burst_dir: Path):
 
 
 def configure_preprocess_defaults(burst_dir):
+
+    """Interactively configure and persist preprocessing settings.
+
+    Args:
+        burst_dir (str or pathlib.Path): Directory associated with the burst
+            defaults configuration.
+
+    Returns:
+        PreprocessConfig | None: Validated preprocessing settings, or ``None``
+            when numeric input or energy bounds are invalid.
+    """
+
     burst_dir = Path(burst_dir)
 
     defaults = load_burst_defaults(burst_dir)
@@ -191,6 +288,8 @@ def configure_preprocess_defaults(burst_dir):
         bkg_t0=bkg_t0, bkg_t1=bkg_t1,
     )
 
+    # Preserve unrelated YAML sections while replacing only the accepted
+    # preprocessing settings for this burst.
     accepted_defaults = defaults
 
     accepted_defaults["preprocess"] = {
@@ -208,6 +307,18 @@ def configure_preprocess_defaults(burst_dir):
 
 
 def load_preprocess_config(burst_dir):
+
+    """Load saved preprocessing settings for a burst.
+
+    Args:
+        burst_dir (str or pathlib.Path): Directory associated with the burst
+            defaults configuration.
+
+    Returns:
+        PreprocessConfig | None: Saved preprocessing settings, or the result of
+            interactive configuration when no saved preprocess section exists.
+    """
+
     burst_dir = Path(burst_dir)
 
     defaults = load_burst_defaults(burst_dir)
@@ -235,6 +346,19 @@ def load_preprocess_config(burst_dir):
 
 
 def run(burst_dir):
+
+    """Preprocess one burst dataset for downstream analysis.
+
+    Args:
+        burst_dir (str or pathlib.Path): Directory containing the burst TTE
+            files and associated defaults configuration.
+
+    Returns:
+        PreprocessResult | None: Merged source TTE data, detector-specific
+            background data, and the effective configuration, or ``None`` when
+            configuration or required NaI data are unavailable.
+    """
+
     burst_dir = Path(burst_dir)
 
     if not burst_dir.exists():
@@ -265,16 +389,18 @@ def run(burst_dir):
         print("BGO data disabled by preprocess configuration.")
         b_detect = []
 
-    # ---- Apply time/energy slices, store backgrounds separately, merge source data ----
-    bkgd_list = []      # NaI backgrounds kept separate
-    merge = []          # source-only TTEs to merge
-    bgo_bkgd = None     # BGO background kept separate
+    # Background data remain detector-specific because each detector requires
+    # its own background model, while source events can be merged for timing.
+    bkgd_list = []
+    merge = []
+    bgo_bkgd = None
 
     # NaI loop
     for f in n_detect:
         tte = GbmTte.open(str(f))
 
-        # background slice
+        # Retain the full background energy range here so downstream background
+        # fitting can apply the energy selection appropriate to each analysis.
         bkgd = tte.slice_time([cfg.bkg_t0, cfg.bkg_t1])
         bkgd_list.append(bkgd)
 
@@ -287,6 +413,9 @@ def run(burst_dir):
 
     # Optional BGO
     if cfg.use_bgo and b_detect:
+
+        # Detector preparation selects a single BGO for each burst, so use the
+        # first matching BGO TTE file when one is available.
         tte_b = GbmTte.open(str(b_detect[0]))
 
         # background slice stored separately
@@ -299,7 +428,8 @@ def run(burst_dir):
         )
         merge.append(tte_b_src)
 
-    # Merge only source-sliced data
+    # Use GDT's full uniqueness check so overlapping detector time ranges do not
+    # cause valid source events to be masked during the merged event stream.
     tte_merge = GbmTte.merge(merge, force_unique=True)
 
     print("Preprocess complete: source slices prepared and merged.")

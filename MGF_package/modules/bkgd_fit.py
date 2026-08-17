@@ -1,3 +1,11 @@
+"""Fit detector backgrounds for Fermi GBM burst analyses.
+
+This module evaluates polynomial background models for NaI and optional BGO
+data, selects the preferred order with sequential F-tests, integrates the
+chosen model over configured energy ranges, and persists reproducible fit
+settings and diagnostics.
+"""
+
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,6 +35,18 @@ except ImportError:
 
 @dataclass
 class PolyFitResult:
+
+    """Cached result for one polynomial background order.
+
+    Attributes:
+        order (int): Polynomial order used in the fit.
+        stat_name (str): Name of the fit statistic reported by GDT.
+        stat_total (float): Total fit statistic across all fitted channels.
+        dof_total (float): Total degrees of freedom across all fitted channels.
+        background_rates (BackgroundRates): Background model interpolated onto
+            the PHAII time bins.
+    """
+
     order: int
     stat_name: str
     stat_total: float
@@ -36,6 +56,20 @@ class PolyFitResult:
 
 @dataclass
 class BackgroundFitSummary:
+
+    """Selected background model and diagnostics for one detector group.
+
+    Attributes:
+        best_order (int): Preferred polynomial order.
+        ftest (list[dict]): Sequential F-test results used for model selection.
+        tested_orders (dict[int, PolyFitResult]): Cached results for every
+            fitted polynomial order.
+        chosen_background (BackgroundRates): Interpolated background model for
+            the selected order.
+        integrated_background: Selected background model integrated over the
+            configured detector energy range.
+    """
+
     best_order: int
     ftest: List[dict]
     tested_orders: Dict[int, PolyFitResult]
@@ -45,29 +79,44 @@ class BackgroundFitSummary:
 
 @dataclass
 class BackgroundFitResult:
+
+    """Background-fit products for the available detector groups.
+
+    Attributes:
+        nai (BackgroundFitSummary): NaI background-fit summary.
+        bgo (BackgroundFitSummary | None): BGO background-fit summary, or
+            ``None`` when no BGO background data are available.
+    """
+
     nai: BackgroundFitSummary
     bgo: Optional[BackgroundFitSummary]
 
 
 def choose_poly_order_f_test(orders, chi2_totals, dof_totals, alpha=0.05):
-    """
-    Sequential nested-model F-test using total chi^2 and total dof.
 
-    orders:      list like [0,1,2,3,4]
-    chi2_totals: list/array same length, total chi^2 for each order
-    dof_totals:  list/array same length, total dof for each order
-    alpha:       significance threshold (0.05 = 95% confidence)
+    """Select a polynomial order with sequential nested-model F-tests.
+
+    Args:
+        orders: Polynomial orders arranged from lowest to highest complexity.
+        chi2_totals: Total chi-square value for each tested order.
+        dof_totals: Total degrees of freedom for each tested order.
+        alpha (float): Significance threshold for accepting the more complex
+            model.
 
     Returns:
-      best_order, results
-      where results is a list of dicts for each comparison.
+        tuple[int, list[dict]]: Selected polynomial order and diagnostics for
+            each sequential model comparison.
     """
+
     chi2 = np.asarray(chi2_totals, dtype=float)
     dof = np.asarray(dof_totals, dtype=float)
 
     results = []
     best_idx = 0
 
+    # Increase model complexity only while each additional polynomial term
+    # provides a statistically significant improvement, stopping at the first
+    # non-significant comparison to avoid overfitting.
     for i in range(len(orders) - 1):
         chi2_L, dof_L = chi2[i], dof[i]
         chi2_H, dof_H = chi2[i + 1], dof[i + 1]
@@ -112,9 +161,18 @@ def _fit_orders_and_cache(
     time_ranges,
     orders: List[int],
 ) -> Dict[int, PolyFitResult]:
+
+    """Fit each requested polynomial order and cache its outputs.
+
+    Args:
+        phaii: GDT PHAII data used for background fitting.
+        time_ranges: Background-fit intervals in seconds.
+        orders (list[int]): Polynomial orders to evaluate.
+
+    Returns:
+        dict[int, PolyFitResult]: Fit results keyed by polynomial order.
     """
-    Fit all requested polynomial orders once and cache the outputs.
-    """
+
     backfitter = BackgroundFitter.from_phaii(
         phaii,
         Polynomial,
@@ -139,6 +197,14 @@ def _fit_orders_and_cache(
 
 
 def _print_fit_diagnostics(label: str, fit_results: Dict[int, PolyFitResult]) -> None:
+
+    """Print fit statistics for each tested polynomial order.
+
+    Args:
+        label (str): Detector-group label included in diagnostic output.
+        fit_results (dict[int, PolyFitResult]): Cached fits keyed by order.
+    """
+
     for order in sorted(fit_results):
         result = fit_results[order]
         print(label, order, result.stat_name, result.stat_total, result.dof_total)
@@ -151,6 +217,21 @@ def _summarize_detector_fit(
     emax: float,
     alpha: float,
 ) -> BackgroundFitSummary:
+
+    """Select and summarize the preferred background model.
+
+    Args:
+        label (str): Detector-group label used in diagnostic output.
+        fit_results (dict[int, PolyFitResult]): Cached fits keyed by order.
+        emin (float): Lower integration energy in keV.
+        emax (float): Upper integration energy in keV.
+        alpha (float): Significance threshold for sequential F-tests.
+
+    Returns:
+        BackgroundFitSummary: Selected order, F-test diagnostics, cached fits,
+            interpolated background, and energy-integrated background.
+    """
+
     orders = sorted(fit_results)
     stats = [fit_results[order].stat_total for order in orders]
     dofs = [fit_results[order].dof_total for order in orders]
@@ -172,14 +253,39 @@ def _summarize_detector_fit(
 def _build_source_exclusion_range(
     phaii,
     src_start: float,
-    src_stop: float
+    src_stop: float,
 ) -> List[Tuple[float, float]]:
+
+    """Build background-fit intervals that exclude the burst.
+
+    Args:
+        phaii: GDT PHAII data defining the available time range.
+        src_start (float): Excluded source-window start in seconds.
+        src_stop (float): Excluded source-window stop in seconds.
+
+    Returns:
+        list[tuple[float, float]]: Pre- and post-source intervals spanning the
+            available PHAII data.
+    """
+
     t0 = float(phaii.data.tstart[0])
     t1 = float(phaii.data.tstop[-1])
     return [(t0, src_start), (src_stop, t1)]
 
 
 def _ranges_to_yaml(time_ranges):
+
+    """Convert time ranges into a YAML-safe representation.
+
+    Args:
+        time_ranges: Iterable of ``(start, stop)`` pairs in seconds, or
+            ``None``.
+
+    Returns:
+        list[list[float]] | None: Interval boundaries rounded to six decimal
+            places, or ``None`` when no ranges are provided.
+    """
+
     if time_ranges is None:
         return None
 
@@ -190,6 +296,17 @@ def _ranges_to_yaml(time_ranges):
 
 
 def _ftest_to_yaml(ftest):
+
+    """Convert F-test diagnostics into YAML-safe values.
+
+    Args:
+        ftest: Iterable of model-comparison dictionaries.
+
+    Returns:
+        list[dict]: Diagnostics with NumPy scalar values converted to native
+            Python types for serialization.
+    """
+
     out = []
 
     for item in ftest:
@@ -209,6 +326,18 @@ def _ftest_to_yaml(ftest):
 
 
 def _background_summary_to_yaml(summary):
+
+    """Convert a detector background summary into YAML-safe metadata.
+
+    Args:
+        summary (BackgroundFitSummary | None): Detector-group fit summary, or
+            ``None`` when that detector group was not fitted.
+
+    Returns:
+        dict | None: Selected order, F-test diagnostics, and scalar statistics
+            for each tested order, or ``None`` when no summary is available.
+    """
+
     if summary is None:
         return None
 
@@ -237,6 +366,20 @@ def _save_background_fit_defaults(
     nai_fit_ranges,
     bgo_fit_ranges,
 ):
+
+    """Persist background-fit settings and diagnostics for one burst.
+
+    Args:
+        session (dict): Shared analysis state containing the preprocessing
+            result and burst configuration.
+        result (BackgroundFitResult): Selected NaI and optional BGO fits.
+        alpha (float): Significance threshold used for polynomial-order tests.
+        orders: Polynomial orders considered during fitting.
+        bin_rate (float): Background PHAII bin width in seconds.
+        nai_fit_ranges: NaI background-fit intervals in seconds.
+        bgo_fit_ranges: BGO background-fit intervals in seconds, or ``None``.
+    """
+
     prep = session["prep"]
     cfg = prep.config
 
@@ -270,6 +413,19 @@ def _save_background_fit_defaults(
 
 
 def _saved_order_for_background_fit(cfg, detector_key):
+
+    """Load a previously selected polynomial order for one detector group.
+
+    Args:
+        cfg: Preprocessing configuration containing the burst directory.
+        detector_key (str): Detector-group key, typically ``"nai"`` or
+            ``"bgo"``.
+
+    Returns:
+        int | None: Saved best-fit polynomial order, or ``None`` when no valid
+            background-fit setting is available.
+    """
+
     defaults = load_burst_defaults(cfg.burst_dir)
 
     if defaults is None:
@@ -296,8 +452,28 @@ def _saved_order_for_background_fit(cfg, detector_key):
 def run(
     session,
     alpha: float = 0.05,
-    orders: Optional[List[int]] = None
+    orders: Optional[List[int]] = None,
 ) -> BackgroundFitResult:
+
+    """Fit NaI and optional BGO backgrounds for one burst.
+
+    Args:
+        session (dict): Shared analysis state containing preprocessing and
+            Bayesian-Blocks results.
+        alpha (float): Significance threshold for sequential polynomial-order
+            F-tests.
+        orders (list[int] | None): Polynomial orders to test. Defaults to
+            orders zero through four.
+
+    Returns:
+        BackgroundFitResult: Selected NaI and optional BGO background models
+            with fit diagnostics.
+
+    Raises:
+        ValueError: If preprocessing or Bayesian-Blocks results are missing, or
+            if Bayesian Blocks do not define a usable burst interval.
+    """
+
     prep = session["prep"]
     blocks = session["bb_result"]
 
@@ -316,16 +492,22 @@ def run(
     if len(bb_edges) < 3:
         raise ValueError("Bayesian Blocks must provide at least 3 edges to define a burst interval.")
 
+    # Treat the first and last Bayesian Blocks as background-dominated regions;
+    # pad the interior burst interval by 0.5 s before excluding it from the fit.
     src_start = bb_edges[1] - 0.5
     src_stop = bb_edges[-2] + 0.5
     bin_rate = blocks.dt
 
+    # Combine detector event streams before fitting so the NaI background model
+    # represents the same summed detector selection used by the timing analysis.
     nai_bkgds = GbmTte.merge(nai_bkgds, force_unique=True)
     nai_bkgd_phaii = nai_bkgds.to_phaii(bin_by_time, bin_rate, time_ref=0.0)
     nai_src_range = _build_source_exclusion_range(nai_bkgd_phaii, src_start, src_stop)
 
     nai_saved_order = _saved_order_for_background_fit(cfg, "nai")
 
+    # Reuse a previously selected order for reproducibility; otherwise test the
+    # configured candidate orders and select among them with the F-test.
     if nai_saved_order is not None:
         print(f"Using saved NaI background polynomial order: {nai_saved_order}")
         nai_orders = [nai_saved_order]
@@ -382,6 +564,8 @@ def run(
         bgo=bgo_summary,
     )
 
+    # Preserve the original model-selection diagnostics when every available
+    # detector group reused its saved order; otherwise record the new F-tests.
     used_saved_orders = (
         nai_saved_order is not None
         and (bgo_bkgd is None or bgo_saved_order is not None)

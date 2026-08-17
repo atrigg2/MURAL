@@ -1,3 +1,11 @@
+"""Command-line entry point for the Fermi GBM burst analysis pipeline.
+
+This module coordinates data acquisition, preprocessing, Bayesian-Blocks
+analysis, background fitting, duration measurements, temporal tests,
+spectral fitting, and light-curve generation for individual bursts or
+CSV-defined batch runs.
+"""
+
 from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot, t90_analysis, MGF_temp_test, spectral_fitting
 from pathlib import Path
 
@@ -19,6 +27,13 @@ ANALYSES = [
 ]
 
 def parse_args():
+
+    """Parse command-line options for single-burst and batch execution.
+
+    Returns:
+        argparse.Namespace: Parsed command-line arguments.
+    """
+
     parser = argparse.ArgumentParser(
         description="Fermi GBM burst analysis pipeline"
     )
@@ -34,12 +49,18 @@ def parse_args():
     return parser.parse_args()
 
 def show_analysis_menu():
+
+    """Display the interactive analysis menu for a single burst."""
+
     print("\nAnalysis options:")
     for i, (label, _) in enumerate(ANALYSES, start=1):
         print(f" {i}. {label}")
     print(" 0. Quit")
 
 def show_batch_analysis_menu():
+
+    """Display the analyses available for batch processing."""
+
     print("\nBatch analysis options:")
     print(" 1. Duration calculation")
     print(" 2. MGF temporal test")
@@ -50,6 +71,13 @@ def show_batch_analysis_menu():
 
 
 def choose_batch_analyses():
+
+    """Prompt for and return the analyses selected for a batch run.
+
+    Returns:
+        list[str]: Unique analysis identifiers in selection order.
+    """
+
     selected = []
 
     while True:
@@ -90,6 +118,9 @@ def choose_batch_analyses():
     return selected    
 
 def show_spectral_time_menu():
+
+    """Display the available spectral-fitting time modes."""
+
     print('\nSpectral fitting options:')
     print(' 1. Time-integrated spectral fit')
     print(' 2. Time-resolved spectral fit')
@@ -97,6 +128,9 @@ def show_spectral_time_menu():
 
 
 def show_time_resolved_interval_menu():
+
+    """Display interval-selection options for time-resolved fitting."""
+
     print('\nTime-resolved interval options:')
     print(' 1. Bayesian Block intervals')
     print(' 2. User-defined intervals')
@@ -104,6 +138,9 @@ def show_time_resolved_interval_menu():
 
 
 def show_spectral_model_menu():
+
+    """Display the spectral models available for fitting."""
+
     print('\nSpectral fitting model options:')
     print(' 1. Best-fit model')
     print(' 2. Power-law')
@@ -113,6 +150,9 @@ def show_spectral_model_menu():
 
 
 def show_spectral_stat_menu():
+
+    """Display the fit statistics available for spectral analysis."""
+
     print('\nSpectral fitting statistic options:')
     print(' 1. cstat')
     print(' 2. pstat')
@@ -121,6 +161,9 @@ def show_spectral_stat_menu():
 
 
 def show_user_interval_input_menu():
+
+    """Display methods for defining custom time-resolved intervals."""
+
     print('\nUser-defined interval options:')
     print(' 1. Enter a bin size to divide T100')
     print(' 2. Manual bin edges')
@@ -128,6 +171,14 @@ def show_user_interval_input_menu():
 
 
 def choose_user_defined_intervals():
+
+    """Prompt for custom time intervals for time-resolved fitting.
+
+    Returns:
+        dict | None: Interval configuration using either a positive bin width
+        or strictly increasing manual bin edges, or ``None`` if cancelled.
+    """
+
     while True:
         show_user_interval_input_menu()
         choice = input('Choose a user-defined interval option: ').strip()
@@ -187,6 +238,13 @@ def choose_user_defined_intervals():
 
 
 def choose_spectral_model():
+
+    """Prompt for the spectral model to use in a fit.
+
+    Returns:
+        str | None: The selected model identifier, or ``None`` if cancelled.
+    """
+
     while True:
         show_spectral_model_menu()
         choice = input('Choose a spectral model option: ').strip()
@@ -206,6 +264,14 @@ def choose_spectral_model():
 
 
 def choose_spectral_statistic():
+
+    """Prompt for the statistic to use in a spectral fit.
+
+    Returns:
+        str | None: The selected statistic identifier, or ``None`` if
+        cancelled.
+    """
+
     while True:
         show_spectral_stat_menu()
         choice = input('Choose a fitting statistic: ').strip()
@@ -223,6 +289,14 @@ def choose_spectral_statistic():
 
 
 def choose_time_resolved_interval_mode():
+
+    """Prompt for the interval source used in time-resolved fitting.
+
+    Returns:
+        str | None: ``"bb_intervals"`` or ``"user_intervals"``, or ``None``
+        if the selection is cancelled.
+    """
+
     while True:
         show_time_resolved_interval_menu()
         choice = input('Choose a time-resolved interval option: ').strip()
@@ -238,6 +312,14 @@ def choose_time_resolved_interval_mode():
 
 
 def run_spectral_menu(session):
+
+    """Run the interactive spectral-fitting workflow for one burst.
+
+    Args:
+        session (dict): Shared analysis state containing the prepared data
+            and results from preceding pipeline stages.
+    """
+
     while True:
         show_spectral_time_menu()
         time_choice = input('Choose a spectral fitting option: ').strip()
@@ -295,6 +377,9 @@ def run_spectral_menu(session):
             
 
 def show_lightcurve_menu():
+
+    """Display the available light-curve plotting modes."""
+
     print('\nLight curve plotting options:')
     print(' 1. Light curve')
     print(' 2. Light curve + background')
@@ -302,6 +387,14 @@ def show_lightcurve_menu():
     print(' 0. Back to main menu')
 
 def run_lightcurve_menu(session):
+
+    """Run the interactive light-curve plotting workflow for one burst.
+
+    Args:
+        session (dict): Shared analysis state containing the prepared data,
+            Bayesian-Blocks result, and background fit.
+    """
+
     while True:
         show_lightcurve_menu()
         choice = input('Choose a light curve option: ').strip()
@@ -326,6 +419,13 @@ def run_lightcurve_menu(session):
 
 
 def choose_batch_lightcurve_modes():
+
+    """Prompt for and return the light-curve modes used in a batch run.
+
+    Returns:
+        list[str]: Unique plotting-mode identifiers in selection order.
+    """
+
     selected = []
 
     while True:
@@ -373,6 +473,9 @@ def choose_batch_lightcurve_modes():
 
 
 def show_duration_menu():
+
+    """Display the available burst-duration measurements."""
+
     print('\nDuration calculation options:')
     print(' 1. T50')
     print(' 2. T90')
@@ -381,6 +484,14 @@ def show_duration_menu():
 
 
 def run_duration_menu(session):
+
+    """Run the interactive duration-analysis workflow for one burst.
+
+    Args:
+        session (dict): Shared analysis state containing the prepared data,
+            Bayesian-Blocks result, and background fit.
+    """
+
     while True:
         show_duration_menu()
         choice = input('Choose a duration option: ').strip()
@@ -404,6 +515,13 @@ def run_duration_menu(session):
             print('Invalid option.')
 
 def choose_batch_duration_modes():
+
+    """Prompt for and return the duration modes used in a batch run.
+
+    Returns:
+        list[str]: Unique duration identifiers in selection order.
+    """
+
     selected = []
 
     while True:
@@ -446,6 +564,17 @@ def choose_batch_duration_modes():
     return selected        
 
 def _safe_column_name(value):
+
+    """Convert a label into a stable CSV-compatible column name.
+
+    Args:
+        value: Value to normalize.
+
+    Returns:
+        str: Lowercase label with common separators replaced by underscores
+        and parentheses removed.
+    """
+
     value = str(value).strip().lower()
     value = value.replace(" ", "_")
     value = value.replace("-", "_")
@@ -456,6 +585,16 @@ def _safe_column_name(value):
 
 
 def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
+
+    """Flatten a spectral-fit result into one batch-output row.
+
+    Args:
+        batch_row (dict): Mutable row receiving fit metadata, parameter values,
+            uncertainties, and fluence outputs.
+        prefix (str): Column-name prefix identifying the spectral analysis mode.
+        spectral_result: Spectral-fitting result object to serialize.
+    """
+
     if spectral_result is None:
         return
 
@@ -466,6 +605,8 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
         batch_row[f"{prefix}_fit_statistic"] = spectral_result.fitter.statistic
         batch_row[f"{prefix}_dof"] = spectral_result.fitter.dof
 
+    # Flatten variable-length fit outputs into stable scalar columns so each
+    # burst remains one row in the aggregate batch-results CSV.
     parameters = getattr(spectral_result, "parameters", None)
 
     if parameters is not None:
@@ -491,6 +632,17 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
 
 
 def _batch_burst_dir_from_trigger(trigger_name):
+
+    """Return the expected local data directory for a trigger.
+
+    Args:
+        trigger_name: Nine-digit trigger identifier, optionally prefixed
+            with ``"GRB"``.
+
+    Returns:
+        pathlib.Path: Path to the burst's local data directory.
+    """
+
     trigger_text = str(trigger_name).strip()
 
     if trigger_text.upper().startswith("GRB"):
@@ -500,6 +652,17 @@ def _batch_burst_dir_from_trigger(trigger_name):
 
 
 def _preprocess_config_to_yaml_section(cfg):
+
+    """Convert preprocessing settings into the persisted YAML structure.
+
+    Args:
+        cfg: Preprocessing configuration containing detector usage, energy
+            bounds, and source/background time windows.
+
+    Returns:
+        dict: YAML-serializable preprocessing settings.
+    """
+
     return {
         "use_bgo": bool(cfg.use_bgo),
         "nai": {"emin": cfg.nai_emin, "emax": cfg.nai_emax},
@@ -510,6 +673,15 @@ def _preprocess_config_to_yaml_section(cfg):
 
 
 def _save_batch_preprocess_defaults(trigger_name, cfg):
+
+    """Persist shared preprocessing settings for one batch burst.
+
+    Args:
+        trigger_name: Nine-digit trigger identifier, optionally prefixed
+            with ``"GRB"``.
+        cfg: Preprocessing configuration to save in the burst defaults file.
+    """
+
     burst_dir = _batch_burst_dir_from_trigger(trigger_name)
 
     defaults = data_redux.load_burst_defaults(burst_dir)
@@ -528,6 +700,14 @@ def _save_batch_preprocess_defaults(trigger_name, cfg):
 
 
 def _write_batch_missing_files_log(error):
+
+    """Append missing detector-file details to the batch error log.
+
+    Args:
+        error: Missing-detector-files exception containing the burst name,
+            data directory, detector-selection source, and missing-file list.
+    """
+
     output_dir = Path("OUT_DIR") / "batch_results"
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -550,6 +730,16 @@ def _write_batch_missing_files_log(error):
 
 
 def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
+
+    """Append an analysis failure and traceback to the batch error log.
+
+    Args:
+        trigger_name: Nine-digit trigger identifier, optionally prefixed
+            with ``"GRB"``.
+        analysis_name (str): Name of the analysis stage that failed.
+        exc (Exception): Exception raised by the analysis.
+    """
+
     output_dir = Path("OUT_DIR") / "batch_results"
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -568,6 +758,18 @@ def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
 
     
 def _localization_override_from_batch_row(row):
+
+    """Build a detector-selection localization from a manifest row.
+
+    Args:
+        row (pandas.Series): Batch-manifest row that may contain ``ra`` and
+            ``dec`` values in degrees.
+
+    Returns:
+        dict | None: Localization metadata for detector selection, or ``None``
+        when coordinates are missing or invalid.
+    """
+
     if "ra" not in row.index or "dec" not in row.index:
         return None
 
@@ -592,7 +794,26 @@ def _localization_override_from_batch_row(row):
     }    
 
 
-def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preprocess_config=None):
+def run_batch_pipeline(
+    manifest,
+    selected_analyses,
+    batch_options,
+    batch_preprocess_config=None,
+):
+
+    """Run the configured analysis workflow for each burst in a manifest.
+
+    Args:
+        manifest (pandas.DataFrame): Batch manifest containing at least a
+            ``trigger_name`` column and optional localization coordinates.
+        selected_analyses (list[str]): Analysis identifiers to run for each
+            successfully prepared burst.
+        batch_options (dict): Per-analysis options such as duration modes,
+            spectral settings, and light-curve modes.
+        batch_preprocess_config: Shared preprocessing configuration applied
+            to each burst, or ``None`` to use the existing burst defaults.
+    """
+
     print("\nPreparing batch pipeline...")
     print(f"Number of bursts: {len(manifest)}")
 
@@ -611,6 +832,8 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
         if "dec" in manifest.columns:
             batch_row["input_dec"] = row["dec"]
 
+        # Prefer manifest coordinates when provided so detector selection uses
+        # the batch-supplied localization instead of relying on catalog lookup.
         localization_override = _localization_override_from_batch_row(row)
 
         if localization_override is not None:
@@ -639,6 +862,8 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
         for key, value in batch_options.items():
             print(f"  - {key}: {value}")
 
+        # Save preprocessing choices before data acquisition so the downloaded
+        # burst is reduced with the same settings selected for the batch.
         if batch_preprocess_config is not None:
             _save_batch_preprocess_defaults(
                 trigger_name,
@@ -671,6 +896,8 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
             print(" Data reduction failed; skipping this burst.")
             continue
 
+        # Keep prerequisite and optional analysis products in one shared state
+        # so downstream modules receive the results produced by earlier stages.
         session = {
             "prep": prep,
             "bb_result": None,
@@ -680,6 +907,8 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
             "spectral_result": None,
         }
 
+        # Establish the burst interval and background model before running any
+        # optional analysis because duration, spectra, and plots depend on both.
         print("\nRunning Bayesian Blocks (batch pipeline step)...")
         session["bb_result"] = BB_analysis.run(session)
         if session["bb_result"] is None:
@@ -769,6 +998,8 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
             for lightcurve_mode in batch_options.get("lightcurve_modes", []):
                 print(f"\nRunning batch light curve plot: {lightcurve_mode}")
 
+                # Plot generation is non-critical to the scientific results, so
+                # record failures without discarding the burst's completed analyses.
                 try:
                     lightcurve_plot.run(
                         session,
@@ -794,7 +1025,9 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
                 batch_row[f"lightcurve_{lightcurve_mode}_created"] = True       
 
         batch_rows.append(batch_row)           
-        
+
+    # Result dictionaries may contain different analysis-specific fields;
+    # DataFrame construction forms their column union and leaves unused values missing.
     results = pd.DataFrame(batch_rows)
 
     print("\nBatch results:")
@@ -809,6 +1042,14 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options, batch_preproc
     print(f"\nSaved batch results: {output_file}")                     
 
 def main():
+
+    """Run the command-line interface for batch or single-burst analysis.
+
+    Returns:
+        int: Process exit status; zero for normal completion and nonzero when
+        setup or a required pipeline stage fails.
+    """
+
     args = parse_args()
 
     if args.manifest_file is not None:
@@ -1031,6 +1272,8 @@ def main():
 
         if fn == BB_analysis.run:
             session["bb_result"] = result
+            # The background model depends on the Bayesian-Block-defined burst
+            # interval, so recompute it whenever the block solution changes.
             if result is not None:
                 print('Re-running background fitting with updated Bayesian Blocks...')
                 session["bkgd_fit"] = bkgd_fit.run(session)
