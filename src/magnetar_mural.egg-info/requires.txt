@@ -1,7 +1,0 @@
-astro-gdt-fermi>=2.2.2
-astropy
-matplotlib
-numpy
-pandas
-PyYAML
-scipy

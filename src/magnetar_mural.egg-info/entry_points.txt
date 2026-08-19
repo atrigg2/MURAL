@@ -1,2 +1,0 @@
-[console_scripts]
-mural = magnetar_mural.cli:main
