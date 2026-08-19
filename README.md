@@ -28,7 +28,7 @@ The current implementation supports Fermi GBM data through GDT, with additional 
 
 The analysis pipeline is organized as a sequence of modular processing steps:
 
-'''text
+```text
 Input event data
         |
         v
