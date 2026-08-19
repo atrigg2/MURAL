@@ -68,3 +68,61 @@ source_stop
 background_start
 background_stop
 ```
+
+
+## Bayesian Blocks
+
+The pipeline uses Bayesian Blocks ([Scargle, J et al. 2013](https://ui.adsabs.harvard.edu/abs/2013ApJ…764..167S)) to identify statistically significant changes in the event rate and to define time intervals for transient analysis.
+
+In the current duration workflow:
+
+- the first Bayesian Block is treated as background;
+- the last Bayesian Block is treated as background; and
+- the interior blocks define the burst interval.
+
+Block significance relative to the fitted background may be reported diagnostically, but it does not impose an additional threshold on the burst interval selected from the Bayesian Blocks.
+
+## Duration Analysis
+
+The pipeline supports the calculation of:
+
+- T50;
+- T90; and
+- T100.
+
+The resulting duration products include the measured duration, its uncertainty, and the corresponding lower and upper time bounds.
+
+
+## Spectral Analysis
+
+The pipeline supports both time-integrated and time-resolved spectral fitting:
+
+Available spectral models currently include:
+
+- best-fit model selection (which tests the three models below and compares them to determine the best fitting model);
+- power-law;
+- Comptonized; and
+- Band.
+
+Available fit statistics include:
+
+- `cstat`;
+- `pstat`; and
+- `pgstat`.
+
+Time-integrated spectral analysis is performed over the T100 burst interval as determined by the Bayesian Blocks analysis. Time-resolved analysis supports fitting over user-defined or pipeline define sub-intervals.
+
+
+## LIght Curves
+
+The pipeline can generate light-curve products for visual inspection of the transient and its surrounding background.
+
+Available light-curve modes currently include:
+
+- light curve only;
+- light curve with fitted background;
+- light curve with fitted background and Bayesian Blocks; and
+- generation of all available light-curve priducts.
+
+These products are intended to provid a visual summary of the event-rate structure and the timing festures identified during analysis.
+
