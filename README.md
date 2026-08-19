@@ -1,1 +1,2 @@
-# MGF_Research
+# SGR Catalog
+
