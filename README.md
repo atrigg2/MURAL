@@ -1,13 +1,15 @@
-# Soft Gamma Repeater Catalog
+# MURAL
 
-A Python analysis framework for building and analyzing soft gamma repeaters (SGRs) and other high-energy transients.
+## Magnetar Unified Record of Activity and Legacy
 
-The project is built using the Gamma-ray Data Tools (GDT) Core package, ([Goldstein et al. 2024](https://github.com/USRA-STI/gdt-core)) and is designed to support transient-event preprocessing, background modeling, temporal analysis, spectral fitting, light-curve generation, and both interactive and batch workflows. The current implementation focuses on Fermi Gamma-ray Burst Monitor (GBM) data, with the long-term goal of extending the framework to additioanl instruments and data products.
+A Python analysis framework for building and analyzing magnetars/soft gamma repeaters (SGRs) and other high-energy transients.
+
+The project is built using the Gamma-ray Data Tools (GDT) Core package, ([Goldstein et al. 2024](https://github.com/USRA-STI/gdt-core)) and is designed to support transient-event preprocessing, background modeling, temporal analysis, spectral fitting, light-curve generation, and both interactive and batch workflows. The current implementation focuses on Fermi Gamma-ray Burst Monitor (GBM) data, with the long-term goal of extending the framework to additional instruments and data products.
 
 
 ## Overview
 
-The SGR Catalog provides a modular workflow for the analysis of high-energy transient events. The framework is intended to support the construction of reporducible transient catalogs from event-level data while keeping instrument-specific handling separate from the core analysis logic.
+The MURAL provides a modular workflow for the analysis of high-energy transient events. The framework is intended to support the construction of reproducible transient catalogs from event-level data while keeping instrument-specific handling separate from the core analysis logic.
 
 The analysis workflow includes:
 
@@ -19,9 +21,18 @@ The analysis workflow includes:
 - time-integrated and time-resolved spectral fitting;
 - light-curve generation;
 - interactive analysis of individual events; and
-- batch processign of large event samples
+- batch processing of large event samples
 
 The current implementation supports Fermi GBM data through GDT, with additional instruments intended to be incrporated as the project develops.
+
+
+## Installation
+
+MURAL can be installed from the repository using:
+
+```bash
+python -m pip install -e .
+```
 
 
 ## Analysis Workflow
@@ -58,7 +69,7 @@ Catalog-level outputs
 
 Each event is analyzed using event-specific source and background time intervals.
 
-The source interval defines the portion of the event data associated with the tranxient. The background interval defines the surrounding data available for estimating the background.
+The source interval defines the portion of the event data associated with the transient. The background interval defines the surrounding data available for estimating the background.
 
 In batch mode, these intervals can be supplied directly through the input manifest using:
 
@@ -72,7 +83,7 @@ background_stop
 
 ## Bayesian Blocks
 
-The pipeline uses Bayesian Blocks ([Scargle, J et al. 2013](https://ui.adsabs.harvard.edu/abs/2013ApJ…764..167S)) to identify statistically significant changes in the event rate and to define time intervals for transient analysis.
+The pipeline uses Bayesian Blocks ([Scargle, J. et al. 2013](https://ui.adsabs.harvard.edu/abs/2013ApJ…764..167S)) to identify statistically significant changes in the event rate and to define time intervals for transient analysis.
 
 In the current duration workflow:
 
@@ -99,7 +110,7 @@ The pipeline supports both time-integrated and time-resolved spectral fitting:
 
 Available spectral models currently include:
 
-- best-fit model selection (which tests the three models below and compares them to determine the best fitting model);
+- best-fit model selection (which tests the three models below and compares them to determine the best-fitting model);
 - power-law;
 - Comptonized; and
 - Band.
@@ -110,10 +121,10 @@ Available fit statistics include:
 - `pstat`; and
 - `pgstat`.
 
-Time-integrated spectral analysis is performed over the T100 burst interval as determined by the Bayesian Blocks analysis. Time-resolved analysis supports fitting over user-defined or pipeline define sub-intervals.
+Time-integrated spectral analysis is performed over the T100 burst interval as determined by the Bayesian Blocks analysis. Time-resolved analysis supports fitting over user-defined or pipeline-define sub-intervals.
 
 
-## LIght Curves
+## Light Curves
 
 The pipeline can generate light-curve products for visual inspection of the transient and its surrounding background.
 
@@ -122,7 +133,7 @@ Available light-curve modes currently include:
 - light curve only;
 - light curve with fitted background;
 - light curve with fitted background and Bayesian Blocks; and
-- generation of all available light-curve priducts.
+- generation of all available light-curve products.
 
-These products are intended to provid a visual summary of the event-rate structure and the timing festures identified during analysis.
+These products are intended to provide a visual summary of the event-rate structure and the timing features identified during analysis.
 

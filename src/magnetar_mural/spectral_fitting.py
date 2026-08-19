@@ -36,22 +36,12 @@ from gdt.core.spectra.fitting import (
 )
 from gdt.core.spectra.functions import PowerLaw, Comptonized, Band
 
-
-try:
-    from modules.config_loader import (
-        load_burst_defaults,
-        load_burst_spectral_config,
-        save_burst_spectral_config,
-        burst_spectral_config_path,
-    )
-except ImportError:
-    from config_loader import (
-        load_burst_defaults,
-        load_burst_spectral_config,
-        save_burst_spectral_config,
-        burst_spectral_config_path,
-    )
-
+from .config_loader import (
+    load_burst_defaults,
+    load_burst_spectral_config,
+    save_burst_spectral_config,
+    burst_spectral_config_path,
+)
 
 @dataclass
 class SpectralFitResult:

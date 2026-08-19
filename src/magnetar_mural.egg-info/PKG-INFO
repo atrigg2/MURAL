@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: magnetar-mural
+Version: 0.1.0
+Summary: MURAL: Magnetar Unified Record of Activity and Legacy
+Requires-Python: >=3.11
+Requires-Dist: astro-gdt-fermi>=2.2.2
+Requires-Dist: astropy
+Requires-Dist: matplotlib
+Requires-Dist: numpy
+Requires-Dist: pandas
+Requires-Dist: PyYAML
+Requires-Dist: scipy

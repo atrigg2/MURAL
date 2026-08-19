@@ -6,17 +6,25 @@ spectral fitting, and light-curve generation for individual bursts or
 CSV-defined batch runs.
 """
 
-from modules import GRB_name, data_redux, BB_analysis, bkgd_fit, lightcurve_plot, t90_analysis, MGF_temp_test, spectral_fitting
 from pathlib import Path
 
 import argparse
 import traceback
+
 import pandas as pd
 
-try:
-    from modules.batch_manifest import load_burst_manifest
-except ImportError:
-    from batch_manifest import load_burst_manifest
+from . import (
+    GRB_name,
+    data_redux,
+    BB_analysis,
+    bkgd_fit,
+    t90_analysis,
+    MGF_temp_test,
+    spectral_fitting,
+    lightcurve_plot,
+)
+from .batch_manifest import load_burst_manifest
+
 
 ANALYSES = [
     ("Bayesian Blocks analysis", BB_analysis.run),

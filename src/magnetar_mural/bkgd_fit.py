@@ -19,18 +19,11 @@ from gdt.core.binning.unbinned import bin_by_time
 from gdt.missions.fermi.gbm.tte import GbmTte
 
 
-try:
-    from modules.config_loader import (
-        load_burst_defaults,
-        save_burst_defaults,
-        burst_defaults_config_path,
-    )
-except ImportError:
-    from config_loader import (
-        load_burst_defaults,
-        save_burst_defaults,
-        burst_defaults_config_path,
-    )
+from .config_loader import (
+    load_burst_defaults,
+    save_burst_defaults,
+    burst_defaults_config_path,
+)
 
 
 @dataclass
