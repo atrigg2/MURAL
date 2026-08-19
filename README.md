@@ -52,7 +52,7 @@ Light-curve and diagnostic products
         |
         v
 Catalog-level outputs
-
+```
 
 ## Preprocessing Windows
 
@@ -62,8 +62,9 @@ The source interval defines the portion of the event data associated with the tr
 
 In batch mode, these intervals can be supplied directly through the input manifest using:
 
-'''text
+```text
 source_start
 source_stop
 background_start
 background_stop
+```
