@@ -1289,5 +1289,5 @@ def main():
         elif fn == MGF_temp_test.run:
             session["mgf_temp_result"] = result
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+# if __name__ == "__main__":
+#     raise SystemExit(main())
