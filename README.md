@@ -137,3 +137,72 @@ Available light-curve modes currently include:
 
 These products are intended to provide a visual summary of the event-rate structure and the timing features identified during analysis.
 
+
+## Usage
+
+Mural can be used interactively to analyze a single event. The following example uses the Fermi GBM trigger '200415367'.
+
+Start MURAL from the command line:
+
+```bash
+mural
+```
+When prompted, enter the nine-digit GBM trigger number:
+
+```text
+Enter GRB name or trigger number: 200415367
+```
+
+MURAL will then request the preprocessing configuration for the burst. Pressing Enter without supplying a value accepts the value shown in brackets.
+
+For example:
+
+```text
+Preprocess inputs (press ENTER to accept defaults)
+
+Use BGO data [yes]:
+NaI Emin (keV) [8.0]:
+NaI Emax (keV) [900.0]:
+BGO Emin (keV) [200.0]:
+BGO Emax (keV) [40000.0]:
+Source window start (s) [-5.0]:
+Source window stop (s) [5.0]:
+Background window start (s) [-200.0]:
+Background window stop (s) [50.0]:
+```
+
+For this example, pressing Enter at each prompt uses the default configuration shown above.
+
+The source and background times are given in seconds relative to the GBM trigger time. The selected preprocessing parameters are saved for the burst so that they can be reused is later analysis.
+
+MURAL then retrieves the required GBM data products, selects the appropriate detectors, and prepares the event data. Bayesian Blocks and background fitting are run as part of the initial preprocessing before the interactive analysis menu is displayed.
+
+The available single-burst analyses are:
+
+```text
+Analysis options:
+ 1. Bayesian Blocks analysis
+ 2. Light curve plotting
+ 3. Duration calculation
+ 4. MGF termporal test
+ 5. Spectral fitting
+ 0. Quit
+ ```
+
+ For example, to calculate T90 for trigger '200415367', select the duration analysis:
+
+ ```text
+ Choose an option: 3
+
+ Duration calculation options:
+  1. T50
+  2. T90
+  3. T100
+  0. Back to main menu
+
+Choose a duration option: 2
+```
+
+After the calculation is complete MURAL returns to the duration menu. Enter '0' to return to the main analysis menu, where additional analyses can be run on the same burst.
+
+When finished, enter '0' fomr the main analysis menu to exit MURAL.
