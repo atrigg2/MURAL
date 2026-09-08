@@ -31,19 +31,11 @@ from gdt.missions.fermi.gbm.localization import hitl_model
 from gdt.missions.fermi.gbm.localization.dol.legacy_dol import legacy_DoL, legacy_dtorad
 from gdt.missions.fermi.gbm.localization.dol import legacy_spectral_models
 
-
-try:
-    from modules.config_loader import (
-        load_burst_timing_config,
-        save_burst_timing_config,
-        burst_timing_config_path,
-    )
-except ImportError:
-    from config_loader import (
-        load_burst_timing_config,
-        save_burst_timing_config,
-        burst_timing_config_path,
-    )
+from .config_loader import (
+    load_burst_timing_config,
+    save_burst_timing_config,
+    burst_timing_config_path,
+)
 
 
 DET_IDS = [

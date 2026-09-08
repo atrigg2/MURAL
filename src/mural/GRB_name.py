@@ -10,7 +10,7 @@ from pathlib import Path
 from gdt.missions.fermi.gbm.finders import TriggerFinder
 from gdt.missions.fermi.gbm.catalogs import BurstCatalog, TriggerCatalog
 
-from modules import localize_trigger
+from . import localize_trigger
 
 
 NAME = 'grb'

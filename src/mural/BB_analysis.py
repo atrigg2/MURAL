@@ -11,18 +11,11 @@ from astropy.stats import bayesian_blocks
 import matplotlib.pyplot as plt
 from gdt.core.binning.unbinned import bin_by_time
 
-try:
-    from modules.config_loader import (
-        load_burst_timing_config,
-        save_burst_timing_config,
-        burst_timing_config_path,
-    )
-except ImportError:
-    from config_loader import (
-        load_burst_timing_config,
-        save_burst_timing_config,
-        burst_timing_config_path,
-    )
+from .config_loader import (
+    load_burst_timing_config,
+    save_burst_timing_config,
+    burst_timing_config_path,
+)
 
 @dataclass
 class BBResult:
