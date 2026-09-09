@@ -331,7 +331,7 @@ def load_preprocess_config(burst_dir):
         src_t0=_get_default(defaults, ["preprocess", "source_window", "start"], -5.0),
         src_t1=_get_default(defaults, ["preprocess", "source_window", "stop"], 50.0),
         bkg_t0=_get_default(defaults, ["preprocess", "background_window", "start"], -200.0),
-        bkg_t1=_get_default(defaults, ["preprocess", "background_window", "stop"], -50.0),
+        bkg_t1=_get_default(defaults, ["preprocess", "background_window", "stop"], 50.0),
     )
 
     return cfg
