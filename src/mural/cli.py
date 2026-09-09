@@ -1185,7 +1185,7 @@ def main():
 
         return 0
     
-    user_input = input("Enter GRB name or trigger number: ").strip()
+    user_input = input("Enter GRB name or burst number: ").strip()
 
     if user_input.upper().startswith("GRB"):
         user_input = user_input[3:]
