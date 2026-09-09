@@ -31,7 +31,7 @@ The current implementation supports Fermi GBM data through GDT, with additional 
 MURAL can be installed from the repository using:
 
 ```bash
-python -m pip install -e .
+python -m pip install .
 ```
 
 
@@ -93,6 +93,9 @@ In the current duration workflow:
 
 Block significance relative to the fitted background may be reported diagnostically, but it does not impose an additional threshold on the burst interval selected from the Bayesian Blocks.
 
+[!NOTE]
+The Bayesian Blocks analysis may take longer for larger background intervals.
+
 ## Duration Analysis
 
 The pipeline supports the calculation of:
@@ -140,17 +143,17 @@ These products are intended to provide a visual summary of the event-rate struct
 
 ## Usage
 
-Mural can be used interactively to analyze a single event. The following example uses the Fermi GBM trigger '200415367'.
+Mural can be used interactively to analyze a single event. The following example uses the Fermi GBM burst number '200415367'.
 
 Start MURAL from the command line:
 
 ```bash
 mural
 ```
-When prompted, enter the nine-digit GBM trigger number:
+When prompted, enter the nine-digit GBM burst number:
 
 ```text
-Enter GRB name or trigger number: 200415367
+Enter GRB name or burst number: 200415367
 ```
 
 MURAL will then request the preprocessing configuration for the burst. Pressing Enter without supplying a value accepts the value shown in brackets.
@@ -171,7 +174,23 @@ Background window start (s) [-200.0]:
 Background window stop (s) [50.0]:
 ```
 
-For this example, pressing Enter at each prompt uses the default configuration shown above.
+For this example, pressing Enter at each prompt uses the default configuration shown above. 
+
+We suggest using the following values, which are consisitent with the analysis in ([Trigg, A. C. et al. 2024](https://www.aanda.org/articles/aa/full_html/2024/07/aa48858-23/aa48858-23.html)):
+
+```text
+Preprocess inputs (press ENTER to accept defaults)
+
+Use BGO data [yes]:
+NaI Emin (keV) [8.0]: 10.0
+NaI Emax (keV) [900.0]: 500.0
+BGO Emin (keV) [200.0]: 10.0
+BGO Emax (keV) [40000.0]: 500.0
+Source window start (s) [-5.0]: -2.0
+Source window stop (s) [5.0]: 2.0
+Background window start (s) [-200.0]: -15.0
+Background window stop (s) [50.0]: 15.0
+```
 
 The source and background times are given in seconds relative to the GBM trigger time. The selected preprocessing parameters are saved for the burst so that they can be reused is later analysis.
 

@@ -7,6 +7,10 @@ used by downstream duration, background, and plotting analyses.
 
 from dataclasses import dataclass
 from typing import List
+import sys
+import threading
+import time
+
 from astropy.stats import bayesian_blocks
 import matplotlib.pyplot as plt
 from gdt.core.binning.unbinned import bin_by_time
@@ -66,6 +70,74 @@ def _get_default(config, keys, fallback):
     return value
 
 
+def _bayesian_blocks_with_progress(times, p0):
+
+    """Run Bayesian Blocks with an indeterminate terminal progress bar."""
+
+    if not sys.stdout.isatty():
+        print("Running Bayesian Blocks...")
+        return bayesian_blocks(times, fitness="events", p0=p0)
+
+    width = 24
+    segment_width = 5
+    stop_event = threading.Event()
+    start_time = time.monotonic()
+
+    def animate():
+        position = 0
+        direction = 1
+
+        while not stop_event.wait(0.1):
+            bar = [" "] * width
+
+            for i in range(position, position + segment_width):
+                bar[i] = "="
+
+            elapsed = time.monotonic() - start_time
+
+            sys.stdout.write(
+                f"\rBayesian Blocks: [{''.join(bar)}] {elapsed:.1f} s"
+            )
+            sys.stdout.flush()
+
+            if position >= width - segment_width:
+                direction = -1
+            elif position <= 0:
+                direction = 1
+
+            position += direction
+
+    progress_thread = threading.Thread(
+        target=animate,
+        daemon=True,
+    )
+    progress_thread.start()
+
+    succeeded = False
+
+    try:
+        edges = bayesian_blocks(times, fitness="events", p0=p0)
+        succeeded = True
+        return edges
+    finally:
+        stop_event.set()
+        progress_thread.join()
+
+        elapsed = time.monotonic() - start_time
+
+        if succeeded:
+            bar = "=" * width
+            status = "done"
+        else:
+            bar = " " * width
+            status = "failed"
+
+        sys.stdout.write(
+            f"\rBayesian Blocks: [{bar}] {status} ({elapsed:.1f} s)\n"
+        )
+        sys.stdout.flush()
+
+
 def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> BBResult:
 
     """Compute Bayesian Blocks for the prepared burst event stream.
@@ -102,7 +174,7 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
     # Derive block edges from the unbinned event times, but use a fine,
     # fixed-width PHAII representation to measure rates and counts per block.
     bb_phaii = tte_merge.to_phaii(bin_by_time, dt, time_ref=0.0)
-    edges = bayesian_blocks(t, fitness="events", p0=p0)
+    edges = _bayesian_blocks_with_progress(t, p0)
 
     print("\nBayesian Block edges:")
     for i, edge in enumerate(edges):
