@@ -257,7 +257,7 @@ def configure_preprocess_defaults(burst_dir):
         )
         bkg_t1 = _prompt_float(
             "Background window end (s)",
-            _get_default(defaults, ["preprocess", "background_window", "stop"], -50.0),
+            _get_default(defaults, ["preprocess", "background_window", "stop"], 50.0),
         )
     except ValueError:
         print("Error: please enter numbers only for these fields.")
