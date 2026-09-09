@@ -93,6 +93,9 @@ In the current duration workflow:
 
 Block significance relative to the fitted background may be reported diagnostically, but it does not impose an additional threshold on the burst interval selected from the Bayesian Blocks.
 
+[!NOTE]
+The Bayesian Blocks analysis may take longer for larger background intervals.
+
 ## Duration Analysis
 
 The pipeline supports the calculation of:
