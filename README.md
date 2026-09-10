@@ -30,6 +30,17 @@ The current implementation supports Fermi GBM data through GDT, with additional 
 
 MURAL can be installed from the repository using:
 
+To install via ``pip``, navigate to the directory where you want the virtual
+environment to live and::
+
+```bash    
+    $ python3 -m venv mural
+    $ source mural/bin/activate
+```
+
+This will create a new virtual environment called "mural" and activates the 
+environment.
+
 ```bash
 python -m pip install .
 ```
@@ -93,7 +104,7 @@ In the current duration workflow:
 
 Block significance relative to the fitted background may be reported diagnostically, but it does not impose an additional threshold on the burst interval selected from the Bayesian Blocks.
 
-[!NOTE]
+>[!NOTE]
 The Bayesian Blocks analysis may take longer for larger background intervals.
 
 ## Duration Analysis

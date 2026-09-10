@@ -1258,7 +1258,7 @@ def main():
 
         idx = int(choice)
         if not (1 <= idx <= len(ANALYSES)):
-            print('Plpease enter a number.')
+            print('Please enter a number.')
             continue
         
         label, fn = ANALYSES[idx - 1]

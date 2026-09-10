@@ -40,7 +40,7 @@ def burst_config_dir(burst_dir):
 
 def burst_defaults_config_path(burst_dir):
     burst_name = burst_name_from_data_dir(burst_dir)
-    return burst_config_dir(burst_dir) / f"{burst_name}_defaults.yaml"
+    return burst_config_dir(burst_dir) / "_defaults.yaml"
 
 
 def load_burst_defaults(burst_dir):
@@ -60,7 +60,7 @@ def save_burst_defaults(burst_dir, config):
 
 def burst_timing_config_path(burst_dir):
     burst_name = burst_name_from_data_dir(burst_dir)
-    return burst_config_dir(burst_dir) / f"{burst_name}_timing.yaml"
+    return burst_config_dir(burst_dir) / "_timing.yaml"
 
 
 def load_burst_timing_config(burst_dir):
@@ -81,7 +81,7 @@ def save_burst_timing_config(burst_dir, config):
 
 def burst_spectral_config_path(burst_dir):
     burst_name = burst_name_from_data_dir(burst_dir)
-    return burst_config_dir(burst_dir) / f"{burst_name}_spectral.yaml"
+    return burst_config_dir(burst_dir) / "_spectral.yaml"
 
 
 def load_burst_spectral_config(burst_dir):
