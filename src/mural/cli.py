@@ -1232,7 +1232,7 @@ def main():
         'spectral_result': None,
     }
 
-    print("\nRunning Bayesian Blocks (pipeline step)...")
+    print("\nRunning Bayesian Blocks (pipeline step)..."))
     session["bb_result"] = BB_analysis.run(session)
     if session["bb_result"] is None:
         print("Stopping (Bayesian Blocks failed).")
@@ -1258,7 +1258,7 @@ def main():
 
         idx = int(choice)
         if not (1 <= idx <= len(ANALYSES)):
-            print('Plpease enter a number.')
+            print('Please enter a number.')
             continue
         
         label, fn = ANALYSES[idx - 1]
