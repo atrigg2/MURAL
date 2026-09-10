@@ -30,6 +30,17 @@ The current implementation supports Fermi GBM data through GDT, with additional 
 
 MURAL can be installed from the repository using:
 
+To install via ``pip``, navigate to the directory where you want the virtual
+environment to live and::
+
+```bash    
+    $ python3 -m venv mural
+    $ source mural/bin/activate
+```
+
+This will create a new virtual environment called "mural" and activates the 
+environment.
+
 ```bash
 python -m pip install .
 ```
