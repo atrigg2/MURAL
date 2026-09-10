@@ -32,6 +32,7 @@ from gdt.core.binning.unbinned import bin_by_time
 from gdt.core.spectra.fitting import (
     SpectralFitter, 
     SpectralFitterCstat,
+    SpectralFitterPstat,
     SpectralFitterPgstat,
 )
 from gdt.core.spectra.functions import PowerLaw, Comptonized, Band
@@ -72,72 +73,6 @@ class SpectralFitResult:
     resolved_results: Any = None
     parameters: Any = None
     fluence: Any = None
-
-
-class SpectralFitterPstat(SpectralFitter):
-
-    """Fit Poisson source counts with a known background model."""
-
-    def __init__(self, pha_list, bkgd_list, rsp_list, **kwargs):
-
-        """Initialize a spectral fitter using the custom P-stat likelihood.
-
-        Args:
-            pha_list: Source PHA spectra for the fitted detector set.
-            bkgd_list: Background spectra corresponding to the source data.
-            rsp_list: Detector response matrices for the fitted spectra.
-            **kwargs: Additional arguments passed to ``SpectralFitter``.
-        """
-
-        super().__init__(pha_list, bkgd_list, rsp_list, pstat, **kwargs)
-
-    def _eval_stat(self, set_num, src_model):
-
-        """Evaluate the P-stat likelihood for one fitted dataset.
-
-        Args:
-            set_num (int): Index of the detector dataset to evaluate.
-            src_model: Predicted source-model rates for the dataset.
-
-        Returns:
-            float: P-stat likelihood value for the selected dataset.
-        """
-
-        return self._stat(
-            self._data[set_num],
-            src_model,
-            self._exposure[set_num],
-            self._back_rates[set_num],
-        )
-
-
-def pstat(obs_counts, mod_rates, exposure, back_rates):
-
-    """Evaluate the Poisson likelihood for source plus known background.
-
-    Args:
-        obs_counts: Observed counts in each spectral bin.
-        mod_rates: Predicted source-model count rates.
-        exposure: Exposure for the fitted dataset.
-        back_rates: Known background count rates.
-
-    Returns:
-        float: Summed log-likelihood value over valid spectral bins.
-    """
-
-    mask = (obs_counts > 0) & ((mod_rates + back_rates) > 0.0)
-    stat = np.zeros_like(obs_counts, dtype=float)
-
-    stat[mask] = (
-        exposure * (mod_rates[mask] + back_rates[mask])
-        - obs_counts[mask] * np.log(exposure * (mod_rates[mask] + back_rates[mask]))
-        - obs_counts[mask] * (1.0 - np.log(obs_counts[mask]))
-    )
-
-    mask = (obs_counts == 0) & ((mod_rates + back_rates) > 0.0)
-    stat[mask] = exposure * (mod_rates[mask] + back_rates[mask])
-
-    return -stat.sum()
 
 
 def _get_model(model: str):
@@ -310,8 +245,8 @@ def _background_fit_ranges_from_bb(phaii, bb_result):
             "background-fit intervals."
         )
 
-    src_start = float(edges[1]) - 0.5
-    src_stop = float(edges[-2]) + 0.5
+    src_start = float(edges[1]) 
+    src_stop = float(edges[-2])
 
     t0 = float(phaii.data.tstart[0])
     t1 = float(phaii.data.tstop[-1])
