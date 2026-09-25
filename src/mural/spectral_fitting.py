@@ -26,8 +26,6 @@ from gdt.missions.fermi.gbm.collection import GbmDetectorCollection
 from gdt.missions.fermi.gbm.response import GbmRsp, GbmRsp2
 
 from gdt.core.plot.model import ModelFit
-from gdt.core.background.fitter import BackgroundFitter
-from gdt.core.background.binned import Polynomial
 from gdt.core.binning.unbinned import bin_by_time
 from gdt.core.spectra.fitting import (
     SpectralFitter, 
@@ -173,85 +171,6 @@ def _find_tte_and_rsp2_files(burst_dir: Path):
     common = sorted(set(tte_map) & set(rsp2_map))
 
     return common, tte_map, rsp2_map
-
-
-def _load_background_orders(cfg):
-
-    """Load the selected background polynomial orders from burst defaults.
-
-    Args:
-        cfg: Preprocessing configuration containing the burst-data directory.
-
-    Returns:
-        tuple: Selected NaI and BGO polynomial orders. The BGO order may be
-            ``None`` when no BGO background fit was saved.
-
-    Raises:
-        RuntimeError: If the saved NaI background polynomial order is missing.
-    """
-
-    defaults = load_burst_defaults(cfg.burst_dir)
-
-    if not isinstance(defaults, dict):
-        raise RuntimeError(
-            "Burst defaults are unavailable; cannot determine the "
-            "background polynomial order for spectral fitting."
-        )
-
-    background_fit = defaults.get("background_fit")
-
-    if not isinstance(background_fit, dict):
-        raise RuntimeError(
-            "Burst defaults do not contain background-fit results."
-        )
-
-    nai_fit = background_fit.get("nai")
-    bgo_fit = background_fit.get("bgo")
-
-    if not isinstance(nai_fit, dict) or nai_fit.get("best_order") is None:
-        raise RuntimeError(
-            "Saved NaI background polynomial order is unavailable."
-        )
-
-    nai_order = int(nai_fit["best_order"])
-
-    bgo_order = None
-    if isinstance(bgo_fit, dict) and bgo_fit.get("best_order") is not None:
-        bgo_order = int(bgo_fit["best_order"])
-
-    return nai_order, bgo_order
-
-
-def _background_fit_ranges_from_bb(phaii, bb_result):
-
-    """Build the background-fit intervals used by the background-analysis stage.
-
-    Args:
-        phaii: Detector PHAII providing the available time-bin boundaries.
-        bb_result: Bayesian-Blocks result defining the detected burst interval.
-
-    Returns:
-        list[tuple]: Pre- and post-burst background fitting intervals in seconds.
-
-    Raises:
-        ValueError: If too few Bayesian-Block edges are available.
-    """
-
-    edges = np.asarray(bb_result.edges, dtype=float)
-
-    if len(edges) < 3:
-        raise ValueError(
-            "Bayesian Blocks must provide at least 3 edges to define "
-            "background-fit intervals."
-        )
-
-    src_start = float(edges[1]) 
-    src_stop = float(edges[-2])
-
-    t0 = float(phaii.data.tstart[0])
-    t1 = float(phaii.data.tstop[-1])
-
-    return [(t0, src_start), (src_stop, t1)]
 
 
 def _load_detector_collections(burst_dir: Path, use_bgo: bool = True):
@@ -975,7 +894,7 @@ def _fit_time_integrated_single_model(
     print(f"Interval:  ({src_range[0]:.6f}, {src_range[1]:.6f})")
     print(f"Detectors: {', '.join(detectors)}")
 
-    # --- Detector-specific PHAIIs for background fitting ---
+    # --- Detector-specific PHAIIs for spectral fitting ---
     phaiis = []
     rsps = []
 
@@ -994,40 +913,33 @@ def _fit_time_integrated_single_model(
     files = GbmDetectorCollection.from_list(phaiis, names=detectors)
     rsps = GbmDetectorCollection.from_list(rsps, names=detectors)
 
-    # Refit each detector background using the same Bayesian-Block-defined source
-    # exclusion and polynomial order selected by the background-fit stage.
-    nai_bkgd_order, bgo_bkgd_order = _load_background_orders(cfg)
+    # Reuse the detector-specific background models produced by the dedicated
+    # background-fitting stage rather than fitting backgrounds again here.
+    bkgd_result = session.get("bkgd_fit")
 
-    backfitters = [
-        BackgroundFitter.from_phaii(
-            file,
-            Polynomial,
-            time_ranges=_background_fit_ranges_from_bb(file, bb_result),
+    if bkgd_result is None:
+        raise ValueError(
+            "session['bkgd_fit'] is required for spectral fitting."
         )
-        for file in files
+
+    detector_backgrounds = bkgd_result.detector_backgrounds
+
+    missing_backgrounds = [
+        detector
+        for detector in detectors
+        if detector.lower() not in detector_backgrounds
     ]
 
-    for detector, backfitter in zip(detectors, backfitters):
-        if detector.lower().startswith("b"):
-            if bgo_bkgd_order is None:
-                raise RuntimeError(
-                    "Saved BGO background polynomial order is unavailable."
-                )
-            order = bgo_bkgd_order
-        else:
-            order = nai_bkgd_order
+    if missing_backgrounds:
+        raise RuntimeError(
+            "Detector-specific background models are unavailable for: "
+            + ", ".join(missing_backgrounds)
+        )
 
-        backfitter.fit(order=order)
-
-    backfitters = GbmDetectorCollection.from_list(
-        backfitters,
-        dets=files.detector(),
-    )
-
-    # Interpolate every fitted detector background onto the common PHAII time-bin
-    # grid before extracting the background spectra used by the spectral fitter.
-    bkgds = backfitters.interpolate_bins(files.data()[0].tstart, files.data()[0].tstop)
-    bkgds = GbmDetectorCollection.from_list(bkgds, dets=files.detector())
+    bkgds = [
+        detector_backgrounds[detector.lower()]
+        for detector in detectors
+    ]
 
     # Apply the configured NaI and BGO energy selections separately when
     # constructing the detector source spectra used by the joint fit.
@@ -1039,7 +951,7 @@ def _fit_time_integrated_single_model(
 
     fitter = fitter_class(
         phas,
-        bkgds.to_list(),
+        bkgds,
         rsps.to_list(),
         method='TNC',
     )
