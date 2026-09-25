@@ -125,6 +125,20 @@ def choose_batch_analyses():
 
     return selected    
 
+def show_spectral_model_menu():
+
+    """Display the spectral models available for fitting."""
+
+    print('\nSpectral fitting model options:')
+    print(' 1. Best-fit model')
+    print(' 2. Power-law')
+    print(' 3. Comptonized')
+    print(' 4. Band')
+    print(' 5. Blackbody')
+    print(' 6. Double Blackbody')
+    print(' 0. Back')
+
+
 def show_spectral_time_menu():
 
     """Display the available spectral-fitting time modes."""
@@ -143,18 +157,6 @@ def show_time_resolved_interval_menu():
     print(' 1. Bayesian Block intervals')
     print(' 2. User-defined intervals')
     print(' 0. Back to spectral fitting menu')
-
-
-def show_spectral_model_menu():
-
-    """Display the spectral models available for fitting."""
-
-    print('\nSpectral fitting model options:')
-    print(' 1. Best-fit model')
-    print(' 2. Power-law')
-    print(' 3. Comptonized')
-    print(' 4. Band')
-    print(' 0. Back')
 
 
 def show_spectral_stat_menu():
@@ -267,6 +269,10 @@ def choose_spectral_model():
             return 'comptonized'
         elif choice == '4':
             return 'band'
+        elif choice == '5':
+            return 'blackbody'
+        elif choice == '6':
+            return 'double_blackbody'
         else:
             print('Invalid option.')
 
