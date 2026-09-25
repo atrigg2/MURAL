@@ -33,7 +33,13 @@ from gdt.core.spectra.fitting import (
     SpectralFitterPstat,
     SpectralFitterPgstat,
 )
-from gdt.core.spectra.functions import PowerLaw, Comptonized, Band
+from gdt.core.spectra.functions import (
+    PowerLaw,
+    Comptonized,
+    Band,
+    BlackBody,
+    SuperFunction,
+)
 
 from .config_loader import (
     load_burst_defaults,
@@ -98,9 +104,29 @@ def _get_model(model: str):
     elif model == "band":
         return Band(), "band"
 
+    elif model == "blackbody":
+        return BlackBody(), "blackbody"
+
+    elif model == "double_blackbody":
+        double_blackbody = SuperFunction.add(
+            BlackBody(),
+            BlackBody(),
+        )
+
+        # Use distinct starting temperatures for the two components while
+        # leaving all four SuperFunction parameters free.
+        double_blackbody.default_values = [
+            0.01, 30.0,
+            0.01, 60.0,
+        ]
+
+        return double_blackbody, "double_blackbody"
+
     else:
         raise ValueError(
-            "model must be one of: 'powerlaw', 'comptonized', 'band', 'best_fit'"
+            "model must be one of: "
+            "'powerlaw', 'comptonized', 'band', 'blackbody', "
+            "'double_blackbody', 'best_fit'"
         )
 
 
@@ -477,6 +503,27 @@ def _print_fit_parameters(fitter, spectral_model, confidence_level=0.9):
     """
 
     param_info = getattr(spectral_model, "param_list", None)
+
+    # GDT gives identical parameter labels to repeated components in a
+    # SuperFunction. Give the two blackbody components distinct labels for
+    # console output and serialized fit records without modifying the model.
+    if (
+        isinstance(spectral_model, SuperFunction)
+        and getattr(spectral_model, "num_components", 1) == 2
+        and param_info is not None
+        and [item[0] for item in param_info] == [
+            "BlackBody: A",
+            "BlackBody: kT",
+            "BlackBody: A",
+            "BlackBody: kT",
+        ]
+    ):
+        param_info = [
+            ("BlackBody 1: A", param_info[0][1], param_info[0][2]),
+            ("BlackBody 1: kT", param_info[1][1], param_info[1][2]),
+            ("BlackBody 2: A", param_info[2][1], param_info[2][2]),
+            ("BlackBody 2: kT", param_info[3][1], param_info[3][2]),
+        ]
 
     try:
         asym_errors = fitter.asymmetric_errors(cl=confidence_level)
