@@ -6,17 +6,17 @@ chosen model over configured energy ranges, and persists reproducible fit
 settings and diagnostics.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.stats import f as f_dist
 
 from gdt.core.background.binned import Polynomial
+from gdt.core.background.primitives import BackgroundChannelRates
 from gdt.core.background.fitter import BackgroundFitter
 from gdt.core.background.fitter import BackgroundRates
 from gdt.core.binning.unbinned import bin_by_time
-from gdt.missions.fermi.gbm.tte import GbmTte
 
 
 from .config_loader import (
@@ -36,15 +36,16 @@ class PolyFitResult:
         stat_name (str): Name of the fit statistic reported by GDT.
         stat_total (float): Total fit statistic across all fitted channels.
         dof_total (float): Total degrees of freedom across all fitted channels.
-        background_rates (BackgroundRates): Background model interpolated onto
-            the PHAII time bins.
+        background_rates (BackgroundRates | None): Background model
+            interpolated onto the PHAII time bins, or ``None`` for aggregated
+            detector-group order diagnostics.
     """
 
     order: int
     stat_name: str
     stat_total: float
     dof_total: float
-    background_rates: BackgroundRates
+    background_rates: Optional[BackgroundRates]
 
 
 @dataclass
@@ -57,32 +58,38 @@ class BackgroundFitSummary:
         ftest (list[dict]): Sequential F-test results used for model selection.
         tested_orders (dict[int, PolyFitResult]): Cached results for every
             fitted polynomial order.
-        chosen_background (BackgroundRates): Interpolated background model for
-            the selected order.
-        integrated_background: Selected background model integrated over the
-            configured detector energy range.
+        chosen_background (BackgroundRates | None): Interpolated background
+            model for the selected order when a single detector-group model
+            exists.
+        integrated_background: Energy-selected background product used by
+            downstream timing and light-curve analyses.
     """
 
     best_order: int
     ftest: List[dict]
     tested_orders: Dict[int, PolyFitResult]
-    chosen_background: BackgroundRates
+    chosen_background: Optional[BackgroundRates]
     integrated_background: Any
 
 
 @dataclass
 class BackgroundFitResult:
 
-    """Background-fit products for the available detector groups.
+    """Background-fit products for the available detectors and detector groups.
 
     Attributes:
-        nai (BackgroundFitSummary): NaI background-fit summary.
+        nai (BackgroundFitSummary): Summed NaI background-fit summary.
         bgo (BackgroundFitSummary | None): BGO background-fit summary, or
             ``None`` when no BGO background data are available.
+        detector_backgrounds (dict[str, BackgroundRates]): Selected background
+            model for each individual detector, keyed by detector name.
     """
 
     nai: BackgroundFitSummary
     bgo: Optional[BackgroundFitSummary]
+    detector_backgrounds: Dict[str, BackgroundRates] = field(
+        default_factory=dict
+    )
 
 
 def choose_poly_order_f_test(orders, chi2_totals, dof_totals, alpha=0.05):
@@ -489,36 +496,202 @@ def run(
     # pad the interior burst interval by 0.5 s before excluding it from the fit.
     src_start = bb_edges[1] - 0.5
     src_stop = bb_edges[-2] + 0.5
-    bin_rate = blocks.dt
 
-    # Combine detector event streams before fitting so the NaI background model
-    # represents the same summed detector selection used by the timing analysis.
-    nai_bkgds = GbmTte.merge(nai_bkgds, force_unique=True)
-    nai_bkgd_phaii = nai_bkgds.to_phaii(bin_by_time, bin_rate, time_ref=0.0)
-    nai_src_range = _build_source_exclusion_range(nai_bkgd_phaii, src_start, src_stop)
+    # The particle background varies slowly compared with the burst, so fit
+    # the background on a coarser grid than the Bayesian-Blocks analysis.
+    # Never use background bins finer than 0.256 s.
+    bin_rate = max(0.256, float(blocks.dt))
 
+    # Build one background fitter per NaI detector. Polynomial-order selection
+    # is based on the summed fit statistic and degrees of freedom across the
+    # detector set, while the detector-specific fitted models are retained for
+    # downstream spectral analysis.
     nai_saved_order = _saved_order_for_background_fit(cfg, "nai")
 
-    # Reuse a previously selected order for reproducibility; otherwise test the
-    # configured candidate orders and select among them with the F-test.
     if nai_saved_order is not None:
         print(f"Using saved NaI background polynomial order: {nai_saved_order}")
         nai_orders = [nai_saved_order]
     else:
-        nai_orders = orders
+        nai_orders = sorted(orders)
 
-    nai_fit_results = _fit_orders_and_cache(
-        nai_bkgd_phaii,
-        time_ranges=nai_src_range,
-        orders=nai_orders,
+    nai_detectors = []
+    nai_phaiis = []
+    nai_fitters = []
+    nai_src_range = None
+
+    for nai_bkgd in nai_bkgds:
+        detector = nai_bkgd.detector
+        if callable(detector):
+            detector = detector()
+        detector = str(detector).lower()
+
+        nai_phaii = nai_bkgd.to_phaii(
+            bin_by_time,
+            bin_rate,
+            time_ref=0.0,
+        )
+
+        nai_detector_range = _build_source_exclusion_range(
+            nai_phaii,
+            src_start,
+            src_stop,
+        )
+
+        if nai_src_range is None:
+            nai_src_range = nai_detector_range
+        elif not np.allclose(
+            np.asarray(nai_detector_range, dtype=float),
+            np.asarray(nai_src_range, dtype=float),
+        ):
+            raise RuntimeError(
+                "NaI detectors do not share the same background-fit time ranges."
+            )
+
+        nai_fitters.append(
+            BackgroundFitter.from_phaii(
+                nai_phaii,
+                Polynomial,
+                time_ranges=nai_detector_range,
+            )
+        )
+        nai_phaiis.append(nai_phaii)
+        nai_detectors.append(detector)
+
+    if not nai_fitters:
+        raise RuntimeError("No NaI background data are available.")
+
+    # Fit one polynomial order at a time across all NaI detectors. Aggregate
+    # the detector statistics before applying the sequential F-test. Stop as
+    # soon as increasing the polynomial order is no longer justified.
+    nai_fit_results = {}
+    nai_ftest = []
+    nai_best_order = nai_orders[0]
+    current_order = None
+
+    for order in nai_orders:
+        for fitter in nai_fitters:
+            fitter.fit(order=order)
+
+        stat_names = {
+            str(fitter.statistic_name)
+            for fitter in nai_fitters
+        }
+
+        if len(stat_names) != 1:
+            raise RuntimeError(
+                "NaI background fitters returned inconsistent statistics."
+            )
+
+        stat_name = stat_names.pop()
+
+        stat_total = float(sum(
+            np.sum(fitter.statistic)
+            for fitter in nai_fitters
+        ))
+
+        dof_total = float(sum(
+            np.sum(fitter.dof)
+            for fitter in nai_fitters
+        ))
+
+        nai_fit_results[order] = PolyFitResult(
+            order=order,
+            stat_name=stat_name,
+            stat_total=stat_total,
+            dof_total=dof_total,
+            background_rates=None,
+        )
+
+        print(
+            "NaI",
+            order,
+            stat_name,
+            stat_total,
+            dof_total,
+        )
+
+        current_order = order
+
+        if nai_saved_order is not None:
+            nai_best_order = order
+            break
+
+        fitted_orders = sorted(nai_fit_results)
+
+        if len(fitted_orders) == 1:
+            nai_best_order = order
+            continue
+
+        stats = [
+            nai_fit_results[fitted_order].stat_total
+            for fitted_order in fitted_orders
+        ]
+        dofs = [
+            nai_fit_results[fitted_order].dof_total
+            for fitted_order in fitted_orders
+        ]
+
+        nai_best_order, nai_ftest = choose_poly_order_f_test(
+            fitted_orders,
+            stats,
+            dofs,
+            alpha=alpha,
+        )
+
+        if nai_best_order != order:
+            break
+
+    print("Best NaI order:", nai_best_order)
+
+    # If the last tested order was rejected, restore each fitter to the
+    # selected order before generating the detector background products.
+    if current_order != nai_best_order:
+        for fitter in nai_fitters:
+            fitter.fit(order=nai_best_order)
+
+    detector_backgrounds = {}
+    nai_channel_backgrounds = []
+
+    # Interpolate only the selected model. Candidate orders were used only for
+    # model selection, avoiding large BackgroundRates arrays for every trial.
+    for detector, phaii, fitter in zip(
+        nai_detectors,
+        nai_phaiis,
+        nai_fitters,
+    ):
+        background = fitter.interpolate_bins(
+            phaii.data.tstart,
+            phaii.data.tstop,
+        )
+
+        detector_backgrounds[detector] = background
+
+        integrated = background.integrate_energy(
+            cfg.nai_emin,
+            cfg.nai_emax,
+        )
+
+        nai_channel_backgrounds.append(
+            BackgroundChannelRates(
+                np.asarray(integrated.rates)[:, None],
+                np.asarray(integrated.rate_uncertainty)[:, None],
+                integrated.tstart,
+                integrated.tstop,
+                np.array([0]),
+                exposure=integrated.exposure,
+            )
+        )
+
+    nai_integrated_background = BackgroundChannelRates.sum_time(
+        nai_channel_backgrounds
     )
-    _print_fit_diagnostics("NaI", nai_fit_results)
-    nai_summary = _summarize_detector_fit(
-        "NaI",
-        nai_fit_results,
-        cfg.nai_emin,
-        cfg.nai_emax,
-        alpha,
+
+    nai_summary = BackgroundFitSummary(
+        best_order=nai_best_order,
+        ftest=nai_ftest,
+        tested_orders=nai_fit_results,
+        chosen_background=None,
+        integrated_background=nai_integrated_background,
     )
 
     bgo_saved_order = None
@@ -552,9 +725,18 @@ def run(
     else:
         print("No BGO background provided; skipping BGO background fitting.")
 
+    if bgo_bkgd is not None and bgo_summary is not None:
+        detector = bgo_bkgd.detector
+        if callable(detector):
+            detector = detector()
+        detector = str(detector).lower()
+
+        detector_backgrounds[detector] = bgo_summary.chosen_background
+
     result = BackgroundFitResult(
         nai=nai_summary,
         bgo=bgo_summary,
+        detector_backgrounds=detector_backgrounds,
     )
 
     # Preserve the original model-selection diagnostics when every available

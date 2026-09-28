@@ -1,8 +1,11 @@
 """Run Bayesian-Blocks timing analysis on merged Fermi GBM TTE data.
 
-This module computes Bayesian-Block edges from unbinned event times, measures
-the count rate and total counts in each block, and persists the timing settings
-used by downstream duration, background, and plotting analyses.
+This module bins the merged event stream at a configurable time resolution,
+computes Bayesian-Block edges from the resulting event counts using a
+change-point prior derived from the original unbinned event population,
+measures the count rate and total counts in each block, and persists the
+timing settings used by downstream duration, background, and plotting
+analyses.
 """
 
 from dataclasses import dataclass
@@ -11,8 +14,7 @@ import sys
 import threading
 import time
 
-from astropy.stats import bayesian_blocks
-import matplotlib.pyplot as plt
+from astropy.stats import bayesian_blocks, Events
 from gdt.core.binning.unbinned import bin_by_time
 
 from .config_loader import (
@@ -32,7 +34,8 @@ class BBResult:
         rates (list[float]): Mean count rate in each block.
         counts (list[float]): Total counts in each block.
         p0 (float): Bayesian-Blocks false-alarm probability.
-        dt (float): Time-bin width in seconds used to measure block rates.
+        dt (float): Time-bin width in seconds used for the binned
+            Bayesian-Blocks input and for measuring block rates.
     """
 
     edges: List[float]
@@ -70,13 +73,28 @@ def _get_default(config, keys, fallback):
     return value
 
 
-def _bayesian_blocks_with_progress(times, p0):
+def _bayesian_blocks_with_progress(times, counts, ncp_prior):
 
-    """Run Bayesian Blocks with an indeterminate terminal progress bar."""
+    """Run binned-event Bayesian Blocks with a terminal progress indicator.
+
+    Args:
+        times: Time-bin centers in seconds relative to trigger time.
+        counts: Integer event counts in each time bin.
+        ncp_prior (float): Change-point prior derived from the original
+            unbinned event count.
+
+    Returns:
+        numpy.ndarray: Bayesian-Block edge times.
+    """
 
     if not sys.stdout.isatty():
         print("Running Bayesian Blocks...")
-        return bayesian_blocks(times, fitness="events", p0=p0)
+        return bayesian_blocks(
+            times,
+            x=counts,
+            fitness="events",
+            ncp_prior=ncp_prior,
+        )
 
     width = 24
     segment_width = 5
@@ -116,7 +134,12 @@ def _bayesian_blocks_with_progress(times, p0):
     succeeded = False
 
     try:
-        edges = bayesian_blocks(times, fitness="events", p0=p0)
+        edges = bayesian_blocks(
+            times,
+            x=counts,
+            fitness="events",
+            ncp_prior=ncp_prior,
+        )
         succeeded = True
         return edges
     finally:
@@ -147,8 +170,9 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
             merged source TTE data.
         p0 (float): Default Bayesian-Blocks false-alarm probability. A saved
             timing configuration takes precedence when available.
-        dt (float): Default bin width in seconds used to measure each block's
-            rate and counts.
+        dt (float): Default time-bin width in seconds used to construct the
+            binned Bayesian-Blocks input and to measure each block's rate
+            and counts.
         do_plot (bool): Reserved plotting option; currently unused.
 
     Returns:
@@ -171,10 +195,29 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
     tte_merge = prep.merged_tte
     t = tte_merge.data.times
 
-    # Derive block edges from the unbinned event times, but use a fine,
-    # fixed-width PHAII representation to measure rates and counts per block.
-    bb_phaii = tte_merge.to_phaii(bin_by_time, dt, time_ref=0.0)
-    edges = _bayesian_blocks_with_progress(t, p0)
+    # Bin the merged event stream at the configured timing resolution before
+    # running Bayesian Blocks. This substantially reduces the computational
+    # cost relative to operating directly on every individual event time.
+    bb_phaii = tte_merge.to_phaii(
+        bin_by_time,
+        dt,
+        time_ref=0.0,
+    )
+    bb_lc = bb_phaii.to_lightcurve()
+
+    bb_times = 0.5 * (bb_lc.lo_edges + bb_lc.hi_edges)
+    bb_counts = bb_lc.counts.astype(int)
+
+    # Preserve the change-point penalty corresponding to the original
+    # unbinned event population even though the Bayesian-Blocks optimization
+    # is performed on the binned event counts.
+    unbinned_ncp_prior = Events(p0=p0).compute_ncp_prior(len(t))
+
+    edges = _bayesian_blocks_with_progress(
+        bb_times,
+        bb_counts,
+        unbinned_ncp_prior,
+    )
 
     print("\nBayesian Block edges:")
     for i, edge in enumerate(edges):
