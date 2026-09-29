@@ -54,6 +54,16 @@ def parse_args():
         help="CSV file containing a batch list of bursts to analyze.",
     )
 
+    parser.add_argument(
+        "--data-dir",
+        dest="local_data_dir",
+        default=None,
+        help=(
+            "Use an existing local directory containing TTE and "
+            "response files instead of downloading data."
+        ),
+    )
+
     return parser.parse_args()
 
 def show_analysis_menu():
@@ -665,6 +675,27 @@ def _batch_burst_dir_from_trigger(trigger_name):
     return Path("OUT_DIR") / f"GRB{trigger_text}" / "data"
 
 
+def _batch_burst_dir_from_row(row):
+
+    """Return the data directory for one batch-manifest row.
+
+    If the row supplies ``data_dir``, use that existing local directory.
+    Otherwise, return the standard trigger-based output directory.
+
+    Args:
+        row (pandas.Series): Batch-manifest row containing ``trigger_name``
+            and optionally ``data_dir``.
+
+    Returns:
+        pathlib.Path: Resolved burst data directory.
+    """
+
+    if "data_dir" in row.index and not pd.isna(row["data_dir"]):
+        return Path(row["data_dir"]).expanduser().resolve()
+
+    return _batch_burst_dir_from_trigger(row["trigger_name"])
+
+
 def _preprocess_config_to_yaml_section(cfg):
 
     """Convert preprocessing settings into the persisted YAML structure.
@@ -686,17 +717,16 @@ def _preprocess_config_to_yaml_section(cfg):
     }
 
 
-def _save_batch_preprocess_defaults(trigger_name, cfg):
+def _save_batch_preprocess_defaults(burst_dir, cfg):
 
     """Persist shared preprocessing settings for one batch burst.
 
     Args:
-        trigger_name: Nine-digit trigger identifier, optionally prefixed
-            with ``"GRB"``.
+        burst_dir: Data directory for the burst.
         cfg: Preprocessing configuration to save in the burst defaults file.
     """
 
-    burst_dir = _batch_burst_dir_from_trigger(trigger_name)
+    burst_dir = Path(burst_dir).expanduser().resolve()
 
     defaults = data_redux.load_burst_defaults(burst_dir)
 
@@ -876,28 +906,36 @@ def run_batch_pipeline(
         for key, value in batch_options.items():
             print(f"  - {key}: {value}")
 
-        # Save preprocessing choices before data acquisition so the downloaded
-        # burst is reduced with the same settings selected for the batch.
+        if "data_dir" in row.index and not pd.isna(row["data_dir"]):
+            burst_dir = _batch_burst_dir_from_row(row)
+
+            if not burst_dir.is_dir():
+                print(f" Local data directory not found; skipping: {burst_dir}")
+                continue
+
+            print(f" Using existing local data: {burst_dir}")
+
+        else:
+            try:
+                burst_dir = GRB_name.run_for_trigger(
+                    trigger_name,
+                    localization_override=localization_override,
+                    use_bgo=(
+                        batch_preprocess_config.use_bgo
+                        if batch_preprocess_config is not None
+                        else True
+                    ),
+                )
+            except GRB_name.MissingDetectorFilesError as exc:
+                _write_batch_missing_files_log(exc)
+                print(" Missing detector files; skipping this burst.")
+                continue
+
         if batch_preprocess_config is not None:
             _save_batch_preprocess_defaults(
-                trigger_name,
+                burst_dir,
                 batch_preprocess_config,
             )
-
-        try:
-            burst_dir = GRB_name.run_for_trigger(
-                trigger_name,
-                localization_override=localization_override,
-                use_bgo=(
-                    batch_preprocess_config.use_bgo
-                    if batch_preprocess_config is not None
-                    else True
-                ),
-            )
-        except GRB_name.MissingDetectorFilesError as exc:
-            _write_batch_missing_files_log(exc)
-            print(" Missing detector files; skipping this burst.")
-            continue
 
         print(f" prepared_burst_dir: {burst_dir}")
 
@@ -1073,13 +1111,12 @@ def main():
         print(manifest)
         print(manifest.dtypes)
 
-        first_trigger_name = manifest.iloc[0]["trigger_name"]
-        first_burst_dir = _batch_burst_dir_from_trigger(first_trigger_name)
+        first_burst_dir = _batch_burst_dir_from_row(manifest.iloc[0])
 
         print("\nBatch preprocess inputs")
         print(
             "These values will be applied to every burst in this batch "
-            "before file download."
+            "before data reduction."
         )
 
         batch_preprocess_config = data_redux.configure_preprocess_defaults(
@@ -1191,38 +1228,57 @@ def main():
 
         return 0
     
-    user_input = input("Enter GRB name or burst number: ").strip()
+    if args.local_data_dir is not None:
+        burst_dir = Path(args.local_data_dir).expanduser().resolve()
 
-    if user_input.upper().startswith("GRB"):
-        user_input = user_input[3:]
+        if not burst_dir.is_dir():
+            print(f"Error: local data directory not found: {burst_dir}")
+            return 1
 
-    if not user_input.isdigit() or len(user_input) != 9:
-        print("Error: input must be 9 digits.")
-        return 1
+        print(f"\nUsing local data directory: {burst_dir}")
 
-    preprocess_burst_dir = _batch_burst_dir_from_trigger(user_input)
+        preprocess_config = data_redux.configure_preprocess_defaults(
+            burst_dir
+        )
 
-    print("\nPreprocess inputs")
-    print(
-        "These values will be saved before file download "
-        "and used during data reduction."
-    )
+        if preprocess_config is None:
+            print("Preprocess configuration failed. Stopping.")
+            return 1
 
-    preprocess_config = data_redux.configure_preprocess_defaults(
-        preprocess_burst_dir
-    )
+    else:
+        user_input = input("Enter GRB name or burst number: ").strip()
 
-    if preprocess_config is None:
-        print("Preprocess configuration failed. Stopping.")
-        return 1
+        if user_input.upper().startswith("GRB"):
+            user_input = user_input[3:]
 
-    burst_dir = GRB_name.run(
-        user_input,
-        use_bgo=preprocess_config.use_bgo,
-    )
-    if not burst_dir:
-        print("Stopping (could not prepare GRB data).")
-        return 1
+        if not user_input.isdigit() or len(user_input) != 9:
+            print("Error: input must be 9 digits.")
+            return 1
+
+        preprocess_burst_dir = _batch_burst_dir_from_trigger(user_input)
+
+        print("\nPreprocess inputs")
+        print(
+            "These values will be saved before file download "
+            "and used during data reduction."
+        )
+
+        preprocess_config = data_redux.configure_preprocess_defaults(
+            preprocess_burst_dir
+        )
+
+        if preprocess_config is None:
+            print("Preprocess configuration failed. Stopping.")
+            return 1
+
+        burst_dir = GRB_name.run(
+            user_input,
+            use_bgo=preprocess_config.use_bgo,
+        )
+
+        if not burst_dir:
+            print("Stopping (could not prepare GRB data).")
+            return 1
 
     prep = data_redux.run(burst_dir)
     if not prep:
