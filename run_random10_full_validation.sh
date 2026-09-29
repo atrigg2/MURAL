@@ -176,7 +176,7 @@ echo "Starting full batch analysis"
 echo "Time: $(date)"
 echo "============================================================"
 
-python -u MGF_package/main.py \
+mural \
     -f "$MANIFEST" \
     < "$RUN_ROOT/full_analysis_answers.txt" \
     2>&1 | tee "$RUN_ROOT/analysis.log"
