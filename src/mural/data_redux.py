@@ -18,6 +18,9 @@ from .config_loader import (
     save_burst_defaults,
     burst_defaults_config_path,
 )
+from .detectors import DetectorSpec
+from .missions.fermi_gbm.adapter import build_detector_specs
+from .missions.fermi_gbm.inventory import inventory_detectors
 
 
 @dataclass
@@ -63,6 +66,9 @@ class PreprocessResult:
 
     Attributes:
         config (PreprocessConfig): Preprocessing settings used for the burst.
+        detector_specs (list[DetectorSpec]): Ordered generic detector
+            specifications corresponding to the detector data used by this
+            preprocessing run.
         merged_tte: Source-sliced NaI and optional BGO TTE data merged into one
             event stream.
         nai_backgrounds (list): Background-sliced NaI TTE objects, retained
@@ -72,6 +78,7 @@ class PreprocessResult:
     """
 
     config: PreprocessConfig
+    detector_specs: List[DetectorSpec]
     merged_tte: Any                 # merged source-sliced TTE
     nai_backgrounds: List[Any]      # NaI background-sliced TTEs (kept separate)
     bgo_background: Optional[Any]   # BGO background-sliced TTE (kept separate, if present)
@@ -381,6 +388,41 @@ def run(burst_dir):
         print("BGO data disabled by preprocess configuration.")
         b_detect = []
 
+    # Build the new generic detector representation in the exact detector
+    # order used by the existing GBM preprocessing path. Downstream modules
+    # continue using the legacy NaI/BGO products until they are migrated.
+    inventory = inventory_detectors(cfg.burst_dir)
+
+    detector_by_tte_path = {
+        files.tte_path.resolve(): detector
+        for detector, files in inventory.items()
+    }
+
+    selected_tte_paths = list(n_detect)
+
+    if cfg.use_bgo and b_detect:
+        selected_tte_paths.append(b_detect[0])
+
+    detector_order = []
+
+    for path in selected_tte_paths:
+        detector = detector_by_tte_path.get(path.resolve())
+
+        if detector is None:
+            raise RuntimeError(
+                "GBM detector inventory could not identify TTE file: "
+                f"{path}"
+            )
+
+        detector_order.append(detector)
+
+    detector_specs = build_detector_specs(
+        inventory,
+        detector_order,
+        nai_energy_range=(cfg.nai_emin, cfg.nai_emax),
+        bgo_energy_range=(cfg.bgo_emin, cfg.bgo_emax),
+    )
+
     # Background data remain detector-specific because each detector requires
     # its own background model, while source events can be merged for timing.
     bkgd_list = []
@@ -427,6 +469,7 @@ def run(burst_dir):
     print("Preprocess complete: source slices prepared and merged.")
     return PreprocessResult(
         config=cfg,
+        detector_specs=detector_specs,
         merged_tte=tte_merge,
         nai_backgrounds=bkgd_list,
         bgo_background=bgo_bkgd,
