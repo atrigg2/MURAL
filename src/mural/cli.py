@@ -587,41 +587,25 @@ def choose_batch_duration_modes():
 
     return selected        
 
-def _safe_column_name(value):
-
-    """Convert a label into a stable CSV-compatible column name.
-
-    Args:
-        value: Value to normalize.
-
-    Returns:
-        str: Lowercase label with common separators replaced by underscores
-        and parentheses removed.
-    """
-
-    value = str(value).strip().lower()
-    value = value.replace(" ", "_")
-    value = value.replace("-", "_")
-    value = value.replace("/", "_")
-    value = value.replace("(", "")
-    value = value.replace(")", "")
-    return value
-
 
 def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
 
-    """Flatten a spectral-fit result into one batch-output row.
+    """Add catalog-level spectral-fit results to one batch-output row.
+
+    Detailed fit parameters, detector selections, and goodness-of-fit
+    diagnostics are retained in the per-burst spectral configuration rather
+    than duplicated in the aggregate batch-results CSV.
 
     Args:
-        batch_row (dict): Mutable row receiving fit metadata, parameter values,
-            uncertainties, and fluence outputs.
+        batch_row (dict): Mutable aggregate batch-results row.
         prefix (str): Column-name prefix identifying the spectral analysis mode.
-        spectral_result: Spectral-fitting result object to serialize.
+        spectral_result: Spectral-fitting result object to summarize.
     """
 
     if spectral_result is None:
         return
 
+    batch_row[f"{prefix}_completed"] = True
     batch_row[f"{prefix}_model"] = spectral_result.model_name
     batch_row[f"{prefix}_statistic"] = spectral_result.statistic_name
 
@@ -629,30 +613,61 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
         batch_row[f"{prefix}_fit_statistic"] = spectral_result.fitter.statistic
         batch_row[f"{prefix}_dof"] = spectral_result.fitter.dof
 
-    # Flatten variable-length fit outputs into stable scalar columns so each
-    # burst remains one row in the aggregate batch-results CSV.
+    src_range = getattr(spectral_result, "src_range", None)
+
+    if src_range is not None:
+        batch_row[f"{prefix}_source_t0"] = src_range[0]
+        batch_row[f"{prefix}_source_t1"] = src_range[1]
+
+    gof = getattr(spectral_result, "gof", None)
+
+    if gof is not None:
+        batch_row[f"{prefix}_gof_method"] = gof.method
+        batch_row[f"{prefix}_gof_p_value"] = gof.p_value
+
+    # Retain the spectral-shape parameters used by the validation tooling
+    # without expanding every model parameter into the aggregate CSV.
     parameters = getattr(spectral_result, "parameters", None)
 
     if parameters is not None:
         for parameter in parameters:
-            name = _safe_column_name(parameter.get("name", "unknown"))
+            name = parameter.get("name")
 
-            batch_row[f"{prefix}_{name}_value"] = parameter.get("value")
-            batch_row[f"{prefix}_{name}_err_minus"] = parameter.get("err_minus")
-            batch_row[f"{prefix}_{name}_err_plus"] = parameter.get("err_plus")
-            batch_row[f"{prefix}_{name}_confidence_level"] = parameter.get("confidence_level")
+            if name == "index":
+                batch_row[f"{prefix}_index_value"] = parameter.get("value")
+            elif name == "Epeak":
+                batch_row[f"{prefix}_epeak_value"] = parameter.get("value")
 
     fluence = getattr(spectral_result, "fluence", None)
 
     if fluence is not None:
-        for key, value in fluence.items():
-            column = f"{prefix}_{_safe_column_name(key)}"
+        energy_range = fluence.get("energy_range")
 
-            if isinstance(value, (list, tuple)):
-                for i, item in enumerate(value):
-                    batch_row[f"{column}_{i}"] = item
-            else:
-                batch_row[column] = value    
+        if energy_range is not None:
+            batch_row[f"{prefix}_energy_range_0"] = energy_range[0]
+            batch_row[f"{prefix}_energy_range_1"] = energy_range[1]
+
+        batch_row[f"{prefix}_fluence_confidence_level"] = fluence.get(
+            "confidence_level"
+        )
+        batch_row[f"{prefix}_photon_fluence"] = fluence.get(
+            "photon_fluence"
+        )
+        batch_row[f"{prefix}_photon_fluence_err_minus"] = fluence.get(
+            "photon_fluence_err_minus"
+        )
+        batch_row[f"{prefix}_photon_fluence_err_plus"] = fluence.get(
+            "photon_fluence_err_plus"
+        )
+        batch_row[f"{prefix}_energy_fluence"] = fluence.get(
+            "energy_fluence"
+        )
+        batch_row[f"{prefix}_energy_fluence_err_minus"] = fluence.get(
+            "energy_fluence_err_minus"
+        )
+        batch_row[f"{prefix}_energy_fluence_err_plus"] = fluence.get(
+            "energy_fluence_err_plus"
+        )
 
 
 def _batch_burst_dir_from_trigger(trigger_name):
