@@ -7,6 +7,7 @@ from .inventory import GbmDetectorFiles
 from .settings import (
     DEFAULT_BGO_ENERGY_RANGE,
     DEFAULT_NAI_ENERGY_RANGE,
+    background_group_for_detector,
     energy_range_for_detector,
 )
 
@@ -77,6 +78,7 @@ def build_detector_specs(
                 tte_path=files.tte_path,
                 response_path=files.response_path,
                 energy_range=energy_range,
+                background_group=background_group_for_detector(detector),
             )
         )
 

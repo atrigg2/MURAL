@@ -60,3 +60,29 @@ def energy_range_for_detector(
     raise ValueError(
         f"Unknown Fermi GBM detector: {detector_name}"
     )
+
+
+def background_group_for_detector(detector_name):
+    """Return the GBM background-fitting group for one detector.
+
+    Args:
+        detector_name (str): GBM detector identifier.
+
+    Returns:
+        str: Background-fitting group identifier.
+
+    Raises:
+        ValueError: If the detector identifier is not recognized.
+    """
+
+    detector = str(detector_name).strip().lower()
+
+    if detector in GBM_NAI_DETECTORS:
+        return "nai"
+
+    if detector in GBM_BGO_DETECTORS:
+        return "bgo"
+
+    raise ValueError(
+        f"Unknown Fermi GBM detector: {detector_name}"
+    )

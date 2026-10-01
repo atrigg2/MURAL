@@ -18,6 +18,8 @@ class DetectorSpec:
         response_path (pathlib.Path | None): Path to the associated response
             file, or ``None`` when no response is available or required.
         energy_range (tuple[float, float]): Analysis energy range in keV.
+        background_group (str): Identifier for the group whose detectors share
+            background-model selection and fitting behavior.
     """
 
     name: str
@@ -26,6 +28,7 @@ class DetectorSpec:
     tte_path: Path
     response_path: Path | None
     energy_range: tuple[float, float]
+    background_group: str
 
 
 @dataclass
