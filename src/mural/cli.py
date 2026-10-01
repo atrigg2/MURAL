@@ -133,7 +133,7 @@ def choose_batch_analyses():
         else:
             print("Invalid option.")
 
-    return selected    
+    return selected
 
 def show_spectral_model_menu():
 
@@ -146,6 +146,7 @@ def show_spectral_model_menu():
     print(' 4. Band')
     print(' 5. Blackbody')
     print(' 6. Double Blackbody')
+    print(' 7. Blackbody + Comptonized')
     print(' 0. Back')
 
 
@@ -283,6 +284,8 @@ def choose_spectral_model():
             return 'blackbody'
         elif choice == '6':
             return 'double_blackbody'
+        elif choice == '7':
+            return 'blackbody_comptonized'
         else:
             print('Invalid option.')
 
@@ -398,7 +401,7 @@ def run_spectral_menu(session):
                 model=model,
                 statistic=statistic,
             )
-            
+
 
 def show_lightcurve_menu():
 
@@ -425,7 +428,7 @@ def run_lightcurve_menu(session):
 
         if choice == '0':
             return
-        
+
         elif choice == '1':
             print('\nPlotting light curve...')
             lightcurve_plot.run(session, mode='without_background')
@@ -522,7 +525,7 @@ def run_duration_menu(session):
 
         if choice == '0':
             return
-        
+
         elif choice == '1':
             print('\nCalculating T50...')
             session['duration_result'] = t90_analysis.run(session, mode='t50')
@@ -585,7 +588,7 @@ def choose_batch_duration_modes():
         else:
             print("Invalid option.")
 
-    return selected        
+    return selected
 
 
 def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
@@ -815,7 +818,7 @@ def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
 
     print(f"Wrote batch analysis error log entry: {output_file}")
 
-    
+
 def _localization_override_from_batch_row(row):
 
     """Build a detector-selection localization from a manifest row.
@@ -850,7 +853,7 @@ def _localization_override_from_batch_row(row):
         "dec": dec,
         "error_radius": None,
         "localization_source": "batch CSV RA/Dec",
-    }    
+    }
 
 
 def run_batch_pipeline(
@@ -876,7 +879,7 @@ def run_batch_pipeline(
     print("\nPreparing batch pipeline...")
     print(f"Number of bursts: {len(manifest)}")
 
-    batch_rows = []    
+    batch_rows = []
 
     for row_index, row in manifest.iterrows():
         trigger_name = row["trigger_name"]
@@ -988,7 +991,7 @@ def run_batch_pipeline(
             print(" Background fitting failed; skipping this burst.")
             continue
 
-        print(" Batch setup complete for this burst.")    
+        print(" Batch setup complete for this burst.")
 
         if "duration" in selected_analyses:
             for duration_mode in batch_options.get("duration_modes", []):
@@ -1007,7 +1010,7 @@ def run_batch_pipeline(
                     batch_row[f"{prefix}_t_lo"] = duration_result.t_lo
                     batch_row[f"{prefix}_t_hi"] = duration_result.t_hi
 
-       
+
         if "mgf_temp" in selected_analyses:
             print("\nRunning batch MGF temporal test...")
             session["mgf_temp_result"] = MGF_temp_test.run(session)
@@ -1059,7 +1062,7 @@ def run_batch_pipeline(
                 batch_row["time_resolved_model"] = spectral_options["model"]
                 batch_row["time_resolved_statistic"] = spectral_options["statistic"]
                 batch_row["time_resolved_interval_mode"] = spectral_options["interval_mode"]
-                batch_row["time_resolved_completed"] = True                
+                batch_row["time_resolved_completed"] = True
 
         if "lightcurve" in selected_analyses:
             for lightcurve_mode in batch_options.get("lightcurve_modes", []):
@@ -1089,9 +1092,9 @@ def run_batch_pipeline(
                     batch_row[f"lightcurve_{lightcurve_mode}_error"] = str(exc)
                     continue
 
-                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True       
+                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True
 
-        batch_rows.append(batch_row)           
+        batch_rows.append(batch_row)
 
     # Result dictionaries may contain different analysis-specific fields;
     # DataFrame construction forms their column union and leaves unused values missing.
@@ -1106,7 +1109,7 @@ def run_batch_pipeline(
     output_file = output_dir / "batch_results.csv"
     results.to_csv(output_file, index=False)
 
-    print(f"\nSaved batch results: {output_file}")                     
+    print(f"\nSaved batch results: {output_file}")
 
 def main():
 
@@ -1219,7 +1222,7 @@ def main():
                 "interval_input": interval_input,
                 "model": spectral_model,
                 "statistic": spectral_statistic,
-            }            
+            }
 
         if "lightcurve" in selected_analyses:
             lightcurve_modes = choose_batch_lightcurve_modes()
@@ -1228,7 +1231,7 @@ def main():
                 print("Light curve plotting was selected, but no light curve modes were chosen.")
                 return 0
 
-            batch_options["lightcurve_modes"] = lightcurve_modes            
+            batch_options["lightcurve_modes"] = lightcurve_modes
 
         print("Selected batch options:")
         for key, value in batch_options.items():
@@ -1242,7 +1245,7 @@ def main():
         )
 
         return 0
-    
+
     if args.local_data_dir is not None:
         burst_dir = Path(args.local_data_dir).expanduser().resolve()
 
@@ -1299,7 +1302,7 @@ def main():
     if not prep:
         print("Stopping (data reduction failed).")
         return 1
-    
+
     session = {
         'prep': prep,
         'bb_result': None,
@@ -1314,7 +1317,7 @@ def main():
     if session["bb_result"] is None:
         print("Stopping (Bayesian Blocks failed).")
         return 1
-    
+
     print("\nRunning background fitting (pipeline step)...")
     session["bkgd_fit"] = bkgd_fit.run(session)
     if session["bkgd_fit"] is None:
@@ -1337,9 +1340,9 @@ def main():
         if not (1 <= idx <= len(ANALYSES)):
             print('Please enter a number.')
             continue
-        
+
         label, fn = ANALYSES[idx - 1]
-        
+
         if label == 'Light curve plotting':
             run_lightcurve_menu(session)
             continue
@@ -1362,7 +1365,7 @@ def main():
             if result is not None:
                 print('Re-running background fitting with updated Bayesian Blocks...')
                 session["bkgd_fit"] = bkgd_fit.run(session)
-                
+
         elif fn == MGF_temp_test.run:
             session["mgf_temp_result"] = result
 

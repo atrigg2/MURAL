@@ -124,11 +124,19 @@ def _get_model(model: str):
 
         return double_blackbody, "double_blackbody"
 
+    elif model == "blackbody_comptonized":
+        blackbody_comptonized = SuperFunction.add(
+            BlackBody(),
+            Comptonized(),
+        )
+
+        return blackbody_comptonized, "blackbody_comptonized"
+
     else:
         raise ValueError(
             "model must be one of: "
             "'powerlaw', 'comptonized', 'band', 'blackbody', "
-            "'double_blackbody', 'best_fit'"
+            "'double_blackbody', 'blackbody_comptonized', 'best_fit'"
         )
 
 
@@ -541,6 +549,15 @@ def _print_fit_parameters(fitter, spectral_model, confidence_level=0.9):
     """
 
     param_info = getattr(spectral_model, "param_list", None)
+
+    free_flags = getattr(spectral_model, "free", None)
+
+    if param_info is not None and free_flags is not None:
+        param_info = [
+            item
+            for item, is_free in zip(param_info, free_flags)
+            if is_free
+        ]
 
     # GDT gives identical parameter labels to repeated components in a
     # SuperFunction. Give the two blackbody components distinct labels for
