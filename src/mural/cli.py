@@ -54,6 +54,16 @@ def parse_args():
         help="CSV file containing a batch list of bursts to analyze.",
     )
 
+    parser.add_argument(
+        "--data-dir",
+        dest="local_data_dir",
+        default=None,
+        help=(
+            "Use an existing local directory containing TTE and "
+            "response files instead of downloading data."
+        ),
+    )
+
     return parser.parse_args()
 
 def show_analysis_menu():
@@ -123,7 +133,22 @@ def choose_batch_analyses():
         else:
             print("Invalid option.")
 
-    return selected    
+    return selected
+
+def show_spectral_model_menu():
+
+    """Display the spectral models available for fitting."""
+
+    print('\nSpectral fitting model options:')
+    print(' 1. Best-fit model')
+    print(' 2. Power-law')
+    print(' 3. Comptonized')
+    print(' 4. Band')
+    print(' 5. Blackbody')
+    print(' 6. Double Blackbody')
+    print(' 7. Blackbody + Comptonized')
+    print(' 0. Back')
+
 
 def show_spectral_time_menu():
 
@@ -143,18 +168,6 @@ def show_time_resolved_interval_menu():
     print(' 1. Bayesian Block intervals')
     print(' 2. User-defined intervals')
     print(' 0. Back to spectral fitting menu')
-
-
-def show_spectral_model_menu():
-
-    """Display the spectral models available for fitting."""
-
-    print('\nSpectral fitting model options:')
-    print(' 1. Best-fit model')
-    print(' 2. Power-law')
-    print(' 3. Comptonized')
-    print(' 4. Band')
-    print(' 0. Back')
 
 
 def show_spectral_stat_menu():
@@ -267,6 +280,12 @@ def choose_spectral_model():
             return 'comptonized'
         elif choice == '4':
             return 'band'
+        elif choice == '5':
+            return 'blackbody'
+        elif choice == '6':
+            return 'double_blackbody'
+        elif choice == '7':
+            return 'blackbody_comptonized'
         else:
             print('Invalid option.')
 
@@ -382,7 +401,7 @@ def run_spectral_menu(session):
                 model=model,
                 statistic=statistic,
             )
-            
+
 
 def show_lightcurve_menu():
 
@@ -409,7 +428,7 @@ def run_lightcurve_menu(session):
 
         if choice == '0':
             return
-        
+
         elif choice == '1':
             print('\nPlotting light curve...')
             lightcurve_plot.run(session, mode='without_background')
@@ -506,7 +525,7 @@ def run_duration_menu(session):
 
         if choice == '0':
             return
-        
+
         elif choice == '1':
             print('\nCalculating T50...')
             session['duration_result'] = t90_analysis.run(session, mode='t50')
@@ -569,43 +588,27 @@ def choose_batch_duration_modes():
         else:
             print("Invalid option.")
 
-    return selected        
-
-def _safe_column_name(value):
-
-    """Convert a label into a stable CSV-compatible column name.
-
-    Args:
-        value: Value to normalize.
-
-    Returns:
-        str: Lowercase label with common separators replaced by underscores
-        and parentheses removed.
-    """
-
-    value = str(value).strip().lower()
-    value = value.replace(" ", "_")
-    value = value.replace("-", "_")
-    value = value.replace("/", "_")
-    value = value.replace("(", "")
-    value = value.replace(")", "")
-    return value
+    return selected
 
 
 def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
 
-    """Flatten a spectral-fit result into one batch-output row.
+    """Add catalog-level spectral-fit results to one batch-output row.
+
+    Detailed fit parameters, detector selections, and goodness-of-fit
+    diagnostics are retained in the per-burst spectral configuration rather
+    than duplicated in the aggregate batch-results CSV.
 
     Args:
-        batch_row (dict): Mutable row receiving fit metadata, parameter values,
-            uncertainties, and fluence outputs.
+        batch_row (dict): Mutable aggregate batch-results row.
         prefix (str): Column-name prefix identifying the spectral analysis mode.
-        spectral_result: Spectral-fitting result object to serialize.
+        spectral_result: Spectral-fitting result object to summarize.
     """
 
     if spectral_result is None:
         return
 
+    batch_row[f"{prefix}_completed"] = True
     batch_row[f"{prefix}_model"] = spectral_result.model_name
     batch_row[f"{prefix}_statistic"] = spectral_result.statistic_name
 
@@ -613,30 +616,61 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
         batch_row[f"{prefix}_fit_statistic"] = spectral_result.fitter.statistic
         batch_row[f"{prefix}_dof"] = spectral_result.fitter.dof
 
-    # Flatten variable-length fit outputs into stable scalar columns so each
-    # burst remains one row in the aggregate batch-results CSV.
+    src_range = getattr(spectral_result, "src_range", None)
+
+    if src_range is not None:
+        batch_row[f"{prefix}_source_t0"] = src_range[0]
+        batch_row[f"{prefix}_source_t1"] = src_range[1]
+
+    gof = getattr(spectral_result, "gof", None)
+
+    if gof is not None:
+        batch_row[f"{prefix}_gof_method"] = gof.method
+        batch_row[f"{prefix}_gof_p_value"] = gof.p_value
+
+    # Retain the spectral-shape parameters used by the validation tooling
+    # without expanding every model parameter into the aggregate CSV.
     parameters = getattr(spectral_result, "parameters", None)
 
     if parameters is not None:
         for parameter in parameters:
-            name = _safe_column_name(parameter.get("name", "unknown"))
+            name = parameter.get("name")
 
-            batch_row[f"{prefix}_{name}_value"] = parameter.get("value")
-            batch_row[f"{prefix}_{name}_err_minus"] = parameter.get("err_minus")
-            batch_row[f"{prefix}_{name}_err_plus"] = parameter.get("err_plus")
-            batch_row[f"{prefix}_{name}_confidence_level"] = parameter.get("confidence_level")
+            if name == "index":
+                batch_row[f"{prefix}_index_value"] = parameter.get("value")
+            elif name == "Epeak":
+                batch_row[f"{prefix}_epeak_value"] = parameter.get("value")
 
     fluence = getattr(spectral_result, "fluence", None)
 
     if fluence is not None:
-        for key, value in fluence.items():
-            column = f"{prefix}_{_safe_column_name(key)}"
+        energy_range = fluence.get("energy_range")
 
-            if isinstance(value, (list, tuple)):
-                for i, item in enumerate(value):
-                    batch_row[f"{column}_{i}"] = item
-            else:
-                batch_row[column] = value    
+        if energy_range is not None:
+            batch_row[f"{prefix}_energy_range_0"] = energy_range[0]
+            batch_row[f"{prefix}_energy_range_1"] = energy_range[1]
+
+        batch_row[f"{prefix}_fluence_confidence_level"] = fluence.get(
+            "confidence_level"
+        )
+        batch_row[f"{prefix}_photon_fluence"] = fluence.get(
+            "photon_fluence"
+        )
+        batch_row[f"{prefix}_photon_fluence_err_minus"] = fluence.get(
+            "photon_fluence_err_minus"
+        )
+        batch_row[f"{prefix}_photon_fluence_err_plus"] = fluence.get(
+            "photon_fluence_err_plus"
+        )
+        batch_row[f"{prefix}_energy_fluence"] = fluence.get(
+            "energy_fluence"
+        )
+        batch_row[f"{prefix}_energy_fluence_err_minus"] = fluence.get(
+            "energy_fluence_err_minus"
+        )
+        batch_row[f"{prefix}_energy_fluence_err_plus"] = fluence.get(
+            "energy_fluence_err_plus"
+        )
 
 
 def _batch_burst_dir_from_trigger(trigger_name):
@@ -657,6 +691,27 @@ def _batch_burst_dir_from_trigger(trigger_name):
         trigger_text = trigger_text[3:]
 
     return Path("OUT_DIR") / f"GRB{trigger_text}" / "data"
+
+
+def _batch_burst_dir_from_row(row):
+
+    """Return the data directory for one batch-manifest row.
+
+    If the row supplies ``data_dir``, use that existing local directory.
+    Otherwise, return the standard trigger-based output directory.
+
+    Args:
+        row (pandas.Series): Batch-manifest row containing ``trigger_name``
+            and optionally ``data_dir``.
+
+    Returns:
+        pathlib.Path: Resolved burst data directory.
+    """
+
+    if "data_dir" in row.index and not pd.isna(row["data_dir"]):
+        return Path(row["data_dir"]).expanduser().resolve()
+
+    return _batch_burst_dir_from_trigger(row["trigger_name"])
 
 
 def _preprocess_config_to_yaml_section(cfg):
@@ -680,17 +735,16 @@ def _preprocess_config_to_yaml_section(cfg):
     }
 
 
-def _save_batch_preprocess_defaults(trigger_name, cfg):
+def _save_batch_preprocess_defaults(burst_dir, cfg):
 
     """Persist shared preprocessing settings for one batch burst.
 
     Args:
-        trigger_name: Nine-digit trigger identifier, optionally prefixed
-            with ``"GRB"``.
+        burst_dir: Data directory for the burst.
         cfg: Preprocessing configuration to save in the burst defaults file.
     """
 
-    burst_dir = _batch_burst_dir_from_trigger(trigger_name)
+    burst_dir = Path(burst_dir).expanduser().resolve()
 
     defaults = data_redux.load_burst_defaults(burst_dir)
 
@@ -764,7 +818,7 @@ def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
 
     print(f"Wrote batch analysis error log entry: {output_file}")
 
-    
+
 def _localization_override_from_batch_row(row):
 
     """Build a detector-selection localization from a manifest row.
@@ -799,7 +853,7 @@ def _localization_override_from_batch_row(row):
         "dec": dec,
         "error_radius": None,
         "localization_source": "batch CSV RA/Dec",
-    }    
+    }
 
 
 def run_batch_pipeline(
@@ -825,7 +879,7 @@ def run_batch_pipeline(
     print("\nPreparing batch pipeline...")
     print(f"Number of bursts: {len(manifest)}")
 
-    batch_rows = []    
+    batch_rows = []
 
     for row_index, row in manifest.iterrows():
         trigger_name = row["trigger_name"]
@@ -870,28 +924,36 @@ def run_batch_pipeline(
         for key, value in batch_options.items():
             print(f"  - {key}: {value}")
 
-        # Save preprocessing choices before data acquisition so the downloaded
-        # burst is reduced with the same settings selected for the batch.
+        if "data_dir" in row.index and not pd.isna(row["data_dir"]):
+            burst_dir = _batch_burst_dir_from_row(row)
+
+            if not burst_dir.is_dir():
+                print(f" Local data directory not found; skipping: {burst_dir}")
+                continue
+
+            print(f" Using existing local data: {burst_dir}")
+
+        else:
+            try:
+                burst_dir = GRB_name.run_for_trigger(
+                    trigger_name,
+                    localization_override=localization_override,
+                    use_bgo=(
+                        batch_preprocess_config.use_bgo
+                        if batch_preprocess_config is not None
+                        else True
+                    ),
+                )
+            except GRB_name.MissingDetectorFilesError as exc:
+                _write_batch_missing_files_log(exc)
+                print(" Missing detector files; skipping this burst.")
+                continue
+
         if batch_preprocess_config is not None:
             _save_batch_preprocess_defaults(
-                trigger_name,
+                burst_dir,
                 batch_preprocess_config,
             )
-
-        try:
-            burst_dir = GRB_name.run_for_trigger(
-                trigger_name,
-                localization_override=localization_override,
-                use_bgo=(
-                    batch_preprocess_config.use_bgo
-                    if batch_preprocess_config is not None
-                    else True
-                ),
-            )
-        except GRB_name.MissingDetectorFilesError as exc:
-            _write_batch_missing_files_log(exc)
-            print(" Missing detector files; skipping this burst.")
-            continue
 
         print(f" prepared_burst_dir: {burst_dir}")
 
@@ -929,7 +991,7 @@ def run_batch_pipeline(
             print(" Background fitting failed; skipping this burst.")
             continue
 
-        print(" Batch setup complete for this burst.")    
+        print(" Batch setup complete for this burst.")
 
         if "duration" in selected_analyses:
             for duration_mode in batch_options.get("duration_modes", []):
@@ -948,7 +1010,7 @@ def run_batch_pipeline(
                     batch_row[f"{prefix}_t_lo"] = duration_result.t_lo
                     batch_row[f"{prefix}_t_hi"] = duration_result.t_hi
 
-       
+
         if "mgf_temp" in selected_analyses:
             print("\nRunning batch MGF temporal test...")
             session["mgf_temp_result"] = MGF_temp_test.run(session)
@@ -1000,7 +1062,7 @@ def run_batch_pipeline(
                 batch_row["time_resolved_model"] = spectral_options["model"]
                 batch_row["time_resolved_statistic"] = spectral_options["statistic"]
                 batch_row["time_resolved_interval_mode"] = spectral_options["interval_mode"]
-                batch_row["time_resolved_completed"] = True                
+                batch_row["time_resolved_completed"] = True
 
         if "lightcurve" in selected_analyses:
             for lightcurve_mode in batch_options.get("lightcurve_modes", []):
@@ -1030,9 +1092,9 @@ def run_batch_pipeline(
                     batch_row[f"lightcurve_{lightcurve_mode}_error"] = str(exc)
                     continue
 
-                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True       
+                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True
 
-        batch_rows.append(batch_row)           
+        batch_rows.append(batch_row)
 
     # Result dictionaries may contain different analysis-specific fields;
     # DataFrame construction forms their column union and leaves unused values missing.
@@ -1047,7 +1109,7 @@ def run_batch_pipeline(
     output_file = output_dir / "batch_results.csv"
     results.to_csv(output_file, index=False)
 
-    print(f"\nSaved batch results: {output_file}")                     
+    print(f"\nSaved batch results: {output_file}")
 
 def main():
 
@@ -1067,13 +1129,12 @@ def main():
         print(manifest)
         print(manifest.dtypes)
 
-        first_trigger_name = manifest.iloc[0]["trigger_name"]
-        first_burst_dir = _batch_burst_dir_from_trigger(first_trigger_name)
+        first_burst_dir = _batch_burst_dir_from_row(manifest.iloc[0])
 
         print("\nBatch preprocess inputs")
         print(
             "These values will be applied to every burst in this batch "
-            "before file download."
+            "before data reduction."
         )
 
         batch_preprocess_config = data_redux.configure_preprocess_defaults(
@@ -1161,7 +1222,7 @@ def main():
                 "interval_input": interval_input,
                 "model": spectral_model,
                 "statistic": spectral_statistic,
-            }            
+            }
 
         if "lightcurve" in selected_analyses:
             lightcurve_modes = choose_batch_lightcurve_modes()
@@ -1170,7 +1231,7 @@ def main():
                 print("Light curve plotting was selected, but no light curve modes were chosen.")
                 return 0
 
-            batch_options["lightcurve_modes"] = lightcurve_modes            
+            batch_options["lightcurve_modes"] = lightcurve_modes
 
         print("Selected batch options:")
         for key, value in batch_options.items():
@@ -1184,45 +1245,64 @@ def main():
         )
 
         return 0
-    
-    user_input = input("Enter GRB name or burst number: ").strip()
 
-    if user_input.upper().startswith("GRB"):
-        user_input = user_input[3:]
+    if args.local_data_dir is not None:
+        burst_dir = Path(args.local_data_dir).expanduser().resolve()
 
-    if not user_input.isdigit() or len(user_input) != 9:
-        print("Error: input must be 9 digits.")
-        return 1
+        if not burst_dir.is_dir():
+            print(f"Error: local data directory not found: {burst_dir}")
+            return 1
 
-    preprocess_burst_dir = _batch_burst_dir_from_trigger(user_input)
+        print(f"\nUsing local data directory: {burst_dir}")
 
-    print("\nPreprocess inputs")
-    print(
-        "These values will be saved before file download "
-        "and used during data reduction."
-    )
+        preprocess_config = data_redux.configure_preprocess_defaults(
+            burst_dir
+        )
 
-    preprocess_config = data_redux.configure_preprocess_defaults(
-        preprocess_burst_dir
-    )
+        if preprocess_config is None:
+            print("Preprocess configuration failed. Stopping.")
+            return 1
 
-    if preprocess_config is None:
-        print("Preprocess configuration failed. Stopping.")
-        return 1
+    else:
+        user_input = input("Enter GRB name or burst number: ").strip()
 
-    burst_dir = GRB_name.run(
-        user_input,
-        use_bgo=preprocess_config.use_bgo,
-    )
-    if not burst_dir:
-        print("Stopping (could not prepare GRB data).")
-        return 1
+        if user_input.upper().startswith("GRB"):
+            user_input = user_input[3:]
+
+        if not user_input.isdigit() or len(user_input) != 9:
+            print("Error: input must be 9 digits.")
+            return 1
+
+        preprocess_burst_dir = _batch_burst_dir_from_trigger(user_input)
+
+        print("\nPreprocess inputs")
+        print(
+            "These values will be saved before file download "
+            "and used during data reduction."
+        )
+
+        preprocess_config = data_redux.configure_preprocess_defaults(
+            preprocess_burst_dir
+        )
+
+        if preprocess_config is None:
+            print("Preprocess configuration failed. Stopping.")
+            return 1
+
+        burst_dir = GRB_name.run(
+            user_input,
+            use_bgo=preprocess_config.use_bgo,
+        )
+
+        if not burst_dir:
+            print("Stopping (could not prepare GRB data).")
+            return 1
 
     prep = data_redux.run(burst_dir)
     if not prep:
         print("Stopping (data reduction failed).")
         return 1
-    
+
     session = {
         'prep': prep,
         'bb_result': None,
@@ -1237,7 +1317,7 @@ def main():
     if session["bb_result"] is None:
         print("Stopping (Bayesian Blocks failed).")
         return 1
-    
+
     print("\nRunning background fitting (pipeline step)...")
     session["bkgd_fit"] = bkgd_fit.run(session)
     if session["bkgd_fit"] is None:
@@ -1260,9 +1340,9 @@ def main():
         if not (1 <= idx <= len(ANALYSES)):
             print('Please enter a number.')
             continue
-        
+
         label, fn = ANALYSES[idx - 1]
-        
+
         if label == 'Light curve plotting':
             run_lightcurve_menu(session)
             continue
@@ -1285,7 +1365,7 @@ def main():
             if result is not None:
                 print('Re-running background fitting with updated Bayesian Blocks...')
                 session["bkgd_fit"] = bkgd_fit.run(session)
-                
+
         elif fn == MGF_temp_test.run:
             session["mgf_temp_result"] = result
 

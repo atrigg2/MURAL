@@ -99,21 +99,11 @@ def load_burst_manifest(path) -> pd.DataFrame:
 
     table["trigger_name"] = table["trigger_name"].astype(str).str.strip()
 
-    # Validate explicitly supplied data directories while leaving the column
-    # optional for manifests that rely on the standard burst-data location.
+    # Normalize optional per-burst data directories. Blank entries remain
+    # missing so the batch pipeline can fall back to normal data acquisition.
     if "data_dir" in table.columns:
-        bad_data_dirs = (
-            table["data_dir"].isna()
-            | (table["data_dir"].astype(str).str.strip() == "")
-        )
-
-        if bad_data_dirs.any():
-            bad_rows = table.index[bad_data_dirs].tolist()
-            raise ValueError(
-                f"Burst manifest contains empty data directories at rows: {bad_rows}"
-            )
-
-        table["data_dir"] = table["data_dir"].astype(str).str.strip()
+        data_dirs = table["data_dir"].astype("string").str.strip()
+        table["data_dir"] = data_dirs.mask(data_dirs == "")
 
     bad_triggers = table["trigger_name"].isna() | (table["trigger_name"] == "")
     if bad_triggers.any():

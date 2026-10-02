@@ -26,16 +26,20 @@ from gdt.missions.fermi.gbm.collection import GbmDetectorCollection
 from gdt.missions.fermi.gbm.response import GbmRsp, GbmRsp2
 
 from gdt.core.plot.model import ModelFit
-from gdt.core.background.fitter import BackgroundFitter
-from gdt.core.background.binned import Polynomial
 from gdt.core.binning.unbinned import bin_by_time
 from gdt.core.spectra.fitting import (
-    SpectralFitter, 
+    SpectralFitter,
     SpectralFitterCstat,
     SpectralFitterPstat,
     SpectralFitterPgstat,
 )
-from gdt.core.spectra.functions import PowerLaw, Comptonized, Band
+from gdt.core.spectra.functions import (
+    PowerLaw,
+    Comptonized,
+    Band,
+    BlackBody,
+    SuperFunction,
+)
 
 from .config_loader import (
     load_burst_defaults,
@@ -61,6 +65,7 @@ class SpectralFitResult:
         resolved_results: Individual fit results for time-resolved analysis.
         parameters: Best-fit parameter values and uncertainties.
         fluence: Photon- and energy-fluence estimates and uncertainties.
+        gof: Goodness-of-fit result for an individual spectral fit.
     """
 
     mode: str
@@ -73,6 +78,7 @@ class SpectralFitResult:
     resolved_results: Any = None
     parameters: Any = None
     fluence: Any = None
+    gof: Any = None
 
 
 def _get_model(model: str):
@@ -100,9 +106,37 @@ def _get_model(model: str):
     elif model == "band":
         return Band(), "band"
 
+    elif model == "blackbody":
+        return BlackBody(), "blackbody"
+
+    elif model == "double_blackbody":
+        double_blackbody = SuperFunction.add(
+            BlackBody(),
+            BlackBody(),
+        )
+
+        # Use distinct starting temperatures for the two components while
+        # leaving all four SuperFunction parameters free.
+        double_blackbody.default_values = [
+            0.01, 30.0,
+            0.01, 60.0,
+        ]
+
+        return double_blackbody, "double_blackbody"
+
+    elif model == "blackbody_comptonized":
+        blackbody_comptonized = SuperFunction.add(
+            BlackBody(),
+            Comptonized(),
+        )
+
+        return blackbody_comptonized, "blackbody_comptonized"
+
     else:
         raise ValueError(
-            "model must be one of: 'powerlaw', 'comptonized', 'band', 'best_fit'"
+            "model must be one of: "
+            "'powerlaw', 'comptonized', 'band', 'blackbody', "
+            "'double_blackbody', 'blackbody_comptonized', 'best_fit'"
         )
 
 
@@ -134,6 +168,42 @@ def _get_fitter_class(statistic: str):
     else:
         raise ValueError(
             "statistic must be one of: 'cstat', 'pstat', 'pgstat'"
+        )
+
+def _get_fit_method(method: str):
+    """Return the canonical optimizer name and fitting options.
+
+    Args:
+        method (str): Requested scipy.optimize.minimize method.
+
+    Returns:
+        tuple: Canonical method name and optimizer-options dictionary.
+
+    Raises:
+        ValueError: If the requested optimizer is unsupported.
+    """
+
+    method_key = method.strip().lower().replace("_", "-")
+
+    if method_key == "nelder-mead":
+        return "Nelder-Mead", {
+            "maxiter": 5000,
+        }
+
+    elif method_key == "tnc":
+        return "TNC", {
+            "maxfun": 10000,
+        }
+
+    elif method_key == "slsqp":
+        return "SLSQP", {
+            "maxiter": 1000,
+        }
+
+    else:
+        raise ValueError(
+            "method must be one of: "
+            "'Nelder-Mead', 'TNC', 'SLSQP'"
         )
 
 
@@ -173,85 +243,6 @@ def _find_tte_and_rsp2_files(burst_dir: Path):
     common = sorted(set(tte_map) & set(rsp2_map))
 
     return common, tte_map, rsp2_map
-
-
-def _load_background_orders(cfg):
-
-    """Load the selected background polynomial orders from burst defaults.
-
-    Args:
-        cfg: Preprocessing configuration containing the burst-data directory.
-
-    Returns:
-        tuple: Selected NaI and BGO polynomial orders. The BGO order may be
-            ``None`` when no BGO background fit was saved.
-
-    Raises:
-        RuntimeError: If the saved NaI background polynomial order is missing.
-    """
-
-    defaults = load_burst_defaults(cfg.burst_dir)
-
-    if not isinstance(defaults, dict):
-        raise RuntimeError(
-            "Burst defaults are unavailable; cannot determine the "
-            "background polynomial order for spectral fitting."
-        )
-
-    background_fit = defaults.get("background_fit")
-
-    if not isinstance(background_fit, dict):
-        raise RuntimeError(
-            "Burst defaults do not contain background-fit results."
-        )
-
-    nai_fit = background_fit.get("nai")
-    bgo_fit = background_fit.get("bgo")
-
-    if not isinstance(nai_fit, dict) or nai_fit.get("best_order") is None:
-        raise RuntimeError(
-            "Saved NaI background polynomial order is unavailable."
-        )
-
-    nai_order = int(nai_fit["best_order"])
-
-    bgo_order = None
-    if isinstance(bgo_fit, dict) and bgo_fit.get("best_order") is not None:
-        bgo_order = int(bgo_fit["best_order"])
-
-    return nai_order, bgo_order
-
-
-def _background_fit_ranges_from_bb(phaii, bb_result):
-
-    """Build the background-fit intervals used by the background-analysis stage.
-
-    Args:
-        phaii: Detector PHAII providing the available time-bin boundaries.
-        bb_result: Bayesian-Blocks result defining the detected burst interval.
-
-    Returns:
-        list[tuple]: Pre- and post-burst background fitting intervals in seconds.
-
-    Raises:
-        ValueError: If too few Bayesian-Block edges are available.
-    """
-
-    edges = np.asarray(bb_result.edges, dtype=float)
-
-    if len(edges) < 3:
-        raise ValueError(
-            "Bayesian Blocks must provide at least 3 edges to define "
-            "background-fit intervals."
-        )
-
-    src_start = float(edges[1]) 
-    src_stop = float(edges[-2])
-
-    t0 = float(phaii.data.tstart[0])
-    t1 = float(phaii.data.tstop[-1])
-
-    return [(t0, src_start), (src_stop, t1)]
 
 
 def _load_detector_collections(burst_dir: Path, use_bgo: bool = True):
@@ -539,7 +530,7 @@ def _build_time_resolved_intervals(
     else:
         raise ValueError(
             "interval_mode must be one of: 'bb_intervals', 'user_intervals'"
-        )    
+        )
 
 
 def _print_fit_parameters(fitter, spectral_model, confidence_level=0.9):
@@ -558,6 +549,36 @@ def _print_fit_parameters(fitter, spectral_model, confidence_level=0.9):
     """
 
     param_info = getattr(spectral_model, "param_list", None)
+
+    free_flags = getattr(spectral_model, "free", None)
+
+    if param_info is not None and free_flags is not None:
+        param_info = [
+            item
+            for item, is_free in zip(param_info, free_flags)
+            if is_free
+        ]
+
+    # GDT gives identical parameter labels to repeated components in a
+    # SuperFunction. Give the two blackbody components distinct labels for
+    # console output and serialized fit records without modifying the model.
+    if (
+        isinstance(spectral_model, SuperFunction)
+        and getattr(spectral_model, "num_components", 1) == 2
+        and param_info is not None
+        and [item[0] for item in param_info] == [
+            "BlackBody: A",
+            "BlackBody: kT",
+            "BlackBody: A",
+            "BlackBody: kT",
+        ]
+    ):
+        param_info = [
+            ("BlackBody 1: A", param_info[0][1], param_info[0][2]),
+            ("BlackBody 1: kT", param_info[1][1], param_info[1][2]),
+            ("BlackBody 2: A", param_info[2][1], param_info[2][2]),
+            ("BlackBody 2: kT", param_info[3][1], param_info[3][2]),
+        ]
 
     try:
         asym_errors = fitter.asymmetric_errors(cl=confidence_level)
@@ -767,16 +788,199 @@ def _fluence_to_yaml(fluence):
     return out
 
 
+def _gof_to_yaml(gof):
+    """Convert a spectral GOF result into YAML-safe summary values."""
+
+    if gof is None:
+        return None
+
+    out = {
+        "method": gof.method,
+        "observed_statistic": float(
+            gof.observed_statistic
+        ),
+        "degrees_of_freedom": (
+            int(gof.degrees_of_freedom)
+            if gof.degrees_of_freedom is not None
+            else None
+        ),
+        "n_channels": (
+            int(gof.n_channels)
+            if gof.n_channels is not None
+            else None
+        ),
+        "p_value": (
+            float(gof.p_value)
+            if gof.p_value is not None
+            else None
+        ),
+        "two_sided_p_value": (
+            float(gof.two_sided_p_value)
+            if gof.two_sided_p_value is not None
+            else None
+        ),
+        "within_3sigma": (
+            bool(gof.within_3sigma)
+            if gof.within_3sigma is not None
+            else None
+        ),
+        "runtime_seconds": float(
+            gof.runtime_seconds
+        ),
+    }
+
+    if gof.method == "kaastra":
+        out.update(
+            {
+                "expected_statistic": float(
+                    gof.expected_statistic
+                ),
+                "statistic_variance": float(
+                    gof.statistic_variance
+                ),
+                "statistic_sigma": float(
+                    gof.statistic_sigma
+                ),
+                "z": float(
+                    gof.z
+                ),
+            }
+        )
+
+    elif gof.method == "monte_carlo":
+        mean_statistic = (
+            gof.mean_simulated_statistic
+        )
+
+        median_statistic = (
+            gof.median_simulated_statistic
+        )
+
+        std_statistic = (
+            gof.std_simulated_statistic
+        )
+
+        out.update(
+            {
+                "n_simulations": int(
+                    gof.n_simulations
+                ),
+                "n_exceeding": int(
+                    gof.n_exceeding
+                ),
+                "successful_fits": int(
+                    gof.successful_fits
+                ),
+                "failed_fits": int(
+                    gof.failed_fits
+                ),
+                "optimizer": gof.optimizer,
+                "workers": int(
+                    gof.workers
+                ),
+                "seed": int(
+                    gof.seed
+                ),
+                "mean_simulated_statistic": (
+                    float(mean_statistic)
+                    if np.isfinite(mean_statistic)
+                    else None
+                ),
+                "median_simulated_statistic": (
+                    float(median_statistic)
+                    if np.isfinite(median_statistic)
+                    else None
+                ),
+                "std_simulated_statistic": (
+                    float(std_statistic)
+                    if np.isfinite(std_statistic)
+                    else None
+                ),
+            }
+        )
+
+    return out
+
+
+def _print_gof_comparison(results):
+    """Print absolute GOF results and return the best GOF result."""
+
+    print("\nAbsolute goodness-of-fit comparison")
+
+    print(
+        f"{'Model':18s} "
+        f"{'Method':14s} "
+        f"{'two-sided p':>13s} "
+        f"{'3-sigma OK':>11s}"
+    )
+
+    comparable = []
+
+    for result in results:
+        gof = result.gof
+
+        if (
+            gof is None
+            or gof.two_sided_p_value is None
+        ):
+            print(
+                f"{result.model_name:18s} "
+                f"{'unavailable':14s} "
+                f"{'--':>13s} "
+                f"{'--':>11s}"
+            )
+            continue
+
+        two_sided_p = float(
+            gof.two_sided_p_value
+        )
+
+        print(
+            f"{result.model_name:18s} "
+            f"{gof.method:14s} "
+            f"{two_sided_p:13.6f} "
+            f"{str(gof.within_3sigma):>11s}"
+        )
+
+        comparable.append(
+            (
+                two_sided_p,
+                result,
+            )
+        )
+
+    if not comparable:
+        print(
+            "Best absolute GOF model: unavailable"
+        )
+        return None
+
+    best_result = max(
+        comparable,
+        key=lambda item: item[0],
+    )[1]
+
+    print(
+        f"Best absolute GOF model: "
+        f"{best_result.model_name}"
+    )
+
+    return best_result
+
+
 def _save_spectral_fit_config(
     session,
     analysis_mode,
     model_name,
     statistic_name,
+    method_name,
+    fit_options,
     src_range,
     detectors,
     fitter,
     parameters,
     fluence,
+    gof,
     plot_path,
 ):
 
@@ -813,8 +1017,8 @@ def _save_spectral_fit_config(
         "analysis_mode": analysis_mode,
         "model": model_name,
         "statistic": statistic_name,
-        "method": "TNC",
-        "maxfun": 10000,
+        "method": method_name,
+        "fit_options": dict(fit_options),
         "source_interval": _range_to_yaml(src_range),
         "background_intervals": [
             [float(cfg.bkg_t0), float(bb_edges[1]) - 0.5],
@@ -829,6 +1033,7 @@ def _save_spectral_fit_config(
         "dof": int(fitter.dof),
         "parameters": parameters,
         "fluence": _fluence_to_yaml(fluence),
+        "goodness_of_fit": _gof_to_yaml(gof),
         "plot": str(plot_path) if plot_path is not None else None,
     }
 
@@ -847,6 +1052,7 @@ def _save_best_fit_comparison_config(
     comptonized_result,
     band_result,
     selected_result,
+    best_gof_result,
     delta_pl_comp,
     delta_comp_band,
 ):
@@ -891,14 +1097,23 @@ def _save_best_fit_comparison_config(
             "powerlaw": {
                 "fit_statistic": float(powerlaw_result.fitter.statistic),
                 "dof": int(powerlaw_result.fitter.dof),
+                "goodness_of_fit": _gof_to_yaml(
+                    powerlaw_result.gof
+                ),
             },
             "comptonized": {
                 "fit_statistic": float(comptonized_result.fitter.statistic),
                 "dof": int(comptonized_result.fitter.dof),
+                "goodness_of_fit": _gof_to_yaml(
+                    comptonized_result.gof
+                ),
             },
             "band": {
                 "fit_statistic": float(band_result.fitter.statistic),
                 "dof": int(band_result.fitter.dof),
+                "goodness_of_fit": _gof_to_yaml(
+                    band_result.gof
+                ),
             },
         },
         "delta_stat": {
@@ -910,6 +1125,11 @@ def _save_best_fit_comparison_config(
             "comptonized_to_band": 11.83,
         },
         "selected_model": selected_result.model_name,
+        "best_absolute_gof_model": (
+            best_gof_result.model_name
+            if best_gof_result is not None
+            else None
+        ),
     }
 
     spectral_config[analysis_mode]["best_fit_comparisons"].append(comparison_record)
@@ -923,6 +1143,7 @@ def _fit_time_integrated_single_model(
     model: str,
     statistic: str,
     src_range: Tuple[float, float] = None,
+    method: str = "Nelder-Mead",
 ) -> SpectralFitResult:
 
     """Fit one spectral model over a single source interval.
@@ -958,6 +1179,7 @@ def _fit_time_integrated_single_model(
 
     spectral_model, model_name = _get_model(model)
     fitter_class, statistic_name = _get_fitter_class(statistic)
+    method_name, fit_options = _get_fit_method(method)
 
     analysis_mode = "time_resolved" if src_range is not None else "time_integrated"
 
@@ -971,11 +1193,11 @@ def _fit_time_integrated_single_model(
     print("Time-integrated spectral analysis")
     print(f"Model:     {model_name}")
     print(f"Statistic: {statistic_name}")
-    print("Method:    TNC")
+    print(f"Method:    {method_name}")
     print(f"Interval:  ({src_range[0]:.6f}, {src_range[1]:.6f})")
     print(f"Detectors: {', '.join(detectors)}")
 
-    # --- Detector-specific PHAIIs for background fitting ---
+    # --- Detector-specific PHAIIs for spectral fitting ---
     phaiis = []
     rsps = []
 
@@ -994,40 +1216,33 @@ def _fit_time_integrated_single_model(
     files = GbmDetectorCollection.from_list(phaiis, names=detectors)
     rsps = GbmDetectorCollection.from_list(rsps, names=detectors)
 
-    # Refit each detector background using the same Bayesian-Block-defined source
-    # exclusion and polynomial order selected by the background-fit stage.
-    nai_bkgd_order, bgo_bkgd_order = _load_background_orders(cfg)
+    # Reuse the detector-specific background models produced by the dedicated
+    # background-fitting stage rather than fitting backgrounds again here.
+    bkgd_result = session.get("bkgd_fit")
 
-    backfitters = [
-        BackgroundFitter.from_phaii(
-            file,
-            Polynomial,
-            time_ranges=_background_fit_ranges_from_bb(file, bb_result),
+    if bkgd_result is None:
+        raise ValueError(
+            "session['bkgd_fit'] is required for spectral fitting."
         )
-        for file in files
+
+    detector_backgrounds = bkgd_result.detector_backgrounds
+
+    missing_backgrounds = [
+        detector
+        for detector in detectors
+        if detector.lower() not in detector_backgrounds
     ]
 
-    for detector, backfitter in zip(detectors, backfitters):
-        if detector.lower().startswith("b"):
-            if bgo_bkgd_order is None:
-                raise RuntimeError(
-                    "Saved BGO background polynomial order is unavailable."
-                )
-            order = bgo_bkgd_order
-        else:
-            order = nai_bkgd_order
+    if missing_backgrounds:
+        raise RuntimeError(
+            "Detector-specific background models are unavailable for: "
+            + ", ".join(missing_backgrounds)
+        )
 
-        backfitter.fit(order=order)
-
-    backfitters = GbmDetectorCollection.from_list(
-        backfitters,
-        dets=files.detector(),
-    )
-
-    # Interpolate every fitted detector background onto the common PHAII time-bin
-    # grid before extracting the background spectra used by the spectral fitter.
-    bkgds = backfitters.interpolate_bins(files.data()[0].tstart, files.data()[0].tstop)
-    bkgds = GbmDetectorCollection.from_list(bkgds, dets=files.detector())
+    bkgds = [
+        detector_backgrounds[detector.lower()]
+        for detector in detectors
+    ]
 
     # Apply the configured NaI and BGO energy selections separately when
     # constructing the detector source spectra used by the joint fit.
@@ -1039,14 +1254,15 @@ def _fit_time_integrated_single_model(
 
     fitter = fitter_class(
         phas,
-        bkgds.to_list(),
+        bkgds,
         rsps.to_list(),
-        method='TNC',
+        method=method_name,
     )
 
-    # TNC limits optimization by function evaluations rather than iterations, so
-    # use ``maxfun`` to control the optimizer budget.
-    fitter.fit(spectral_model, options={'maxfun': 10000})
+    fitter.fit(
+        spectral_model,
+        options=fit_options,
+    )
 
     print(f"Fit statistic: {fitter.statistic}")
     print(f"Degrees of freedom: {fitter.dof}")
@@ -1080,20 +1296,7 @@ def _fit_time_integrated_single_model(
         confidence_level=0.9,
     )
 
-    _save_spectral_fit_config(
-        session,
-        analysis_mode,
-        model_name,
-        statistic_name,
-        src_range,
-        detectors,
-        fitter,
-        parameters,
-        fluence,
-        plot_path,
-    )
-
-    return SpectralFitResult(
+    fit_result = SpectralFitResult(
         mode=analysis_mode,
         model_name=model_name,
         statistic_name=statistic_name,
@@ -1105,11 +1308,61 @@ def _fit_time_integrated_single_model(
         fluence=fluence,
     )
 
+    if statistic_name in {
+        "pstat",
+        "pgstat",
+    }:
+        # Local import avoids a module-level circular import because
+        # spectral_gof imports spectral_fitting for shared model/fitter helpers.
+        from . import spectral_gof
+
+        gof_result = spectral_gof.run(
+            session,
+            burst_dir,
+            fit_result,
+            model_name,
+            method="auto",
+        )
+
+        fit_result.gof = gof_result
+
+        spectral_gof.print_summary(
+            gof_result
+        )
+
+    else:
+        print(
+            "\nSpectral goodness of fit"
+        )
+        print(
+            f"Automatic GOF is not currently "
+            f"supported for {statistic_name}."
+        )
+
+    _save_spectral_fit_config(
+        session,
+        analysis_mode,
+        model_name,
+        statistic_name,
+        method_name,
+        fit_options,
+        src_range,
+        detectors,
+        fitter,
+        parameters,
+        fluence,
+        fit_result.gof,
+        plot_path,
+    )
+
+    return fit_result
+
 
 def _fit_best_model_for_src_range(
     session,
     src_range: Tuple[float, float],
     statistic: str,
+    method: str = "Nelder-Mead",
 ) -> SpectralFitResult:
 
     """Select the preferred spectral model for one source interval.
@@ -1129,18 +1382,23 @@ def _fit_best_model_for_src_range(
         model="powerlaw",
         statistic=statistic,
         src_range=src_range,
+        method=method,
     )
+
     comptonized_result = _fit_time_integrated_single_model(
         session,
         model="comptonized",
         statistic=statistic,
         src_range=src_range,
+        method=method,
     )
+
     band_result = _fit_time_integrated_single_model(
         session,
         model="band",
         statistic=statistic,
         src_range=src_range,
+        method=method,
     )
 
     delta_pl_comp = powerlaw_result.fitter.statistic - comptonized_result.fitter.statistic
@@ -1176,6 +1434,14 @@ def _fit_best_model_for_src_range(
 
     print(f"Selected best-fit model: {selected_result.model_name}")
 
+    best_gof_result = _print_gof_comparison(
+        [
+            powerlaw_result,
+            comptonized_result,
+            band_result,
+        ]
+    )
+
     _save_best_fit_comparison_config(
         session,
         "time_resolved",
@@ -1185,6 +1451,7 @@ def _fit_best_model_for_src_range(
         comptonized_result,
         band_result,
         selected_result,
+        best_gof_result,
         delta_pl_comp,
         delta_comp_band,
     )
@@ -1196,6 +1463,7 @@ def _run_time_integrated(
     session,
     model: str = "comptonized",
     statistic: str = "pstat",
+    method: str = "Nelder-Mead",
 ) -> SpectralFitResult:
 
     """Run a time-integrated spectral analysis.
@@ -1229,18 +1497,21 @@ def _run_time_integrated(
         return _fit_time_integrated_best_model(
             session,
             statistic=statistic,
+            method=method,
         )
 
     return _fit_time_integrated_single_model(
         session,
         model=model,
         statistic=statistic,
+        method=method,
     )
 
 
 def _fit_time_integrated_best_model(
     session,
     statistic: str,
+    method: str = "Nelder-Mead",
 ) -> SpectralFitResult:
 
     """Select the preferred model for the integrated source interval.
@@ -1258,16 +1529,21 @@ def _fit_time_integrated_best_model(
         session,
         model="powerlaw",
         statistic=statistic,
+        method=method,
     )
+
     comptonized_result = _fit_time_integrated_single_model(
         session,
         model="comptonized",
         statistic=statistic,
+        method=method,
     )
+
     band_result = _fit_time_integrated_single_model(
         session,
         model="band",
         statistic=statistic,
+        method=method,
     )
 
     delta_pl_comp = powerlaw_result.fitter.statistic - comptonized_result.fitter.statistic
@@ -1302,6 +1578,14 @@ def _fit_time_integrated_best_model(
 
     print(f"Selected best-fit model: {selected_result.model_name}")
 
+    best_gof_result = _print_gof_comparison(
+        [
+            powerlaw_result,
+            comptonized_result,
+            band_result,
+        ]
+    )
+
     _save_best_fit_comparison_config(
         session,
         "time_integrated",
@@ -1311,6 +1595,7 @@ def _fit_time_integrated_best_model(
         comptonized_result,
         band_result,
         selected_result,
+        best_gof_result,
         delta_pl_comp,
         delta_comp_band,
     )
@@ -1322,6 +1607,7 @@ def _run_time_resolved(
     session,
     model: str = "comptonized",
     statistic: str = "pstat",
+    method: str = "Nelder-Mead",
     interval_mode: str = "bb_intervals",
     interval_input=None,
 ) -> SpectralFitResult:
@@ -1383,6 +1669,7 @@ def _run_time_resolved(
                 session,
                 src_range=src_range,
                 statistic=statistic,
+                method=method,
             )
         else:
             result = _fit_time_integrated_single_model(
@@ -1390,6 +1677,7 @@ def _run_time_resolved(
                 model=model,
                 statistic=statistic,
                 src_range=src_range,
+                method=method,
             )
 
         resolved_results.append(result)
@@ -1413,6 +1701,7 @@ def run(
     mode: str = "time_integrated",
     model: str = "comptonized",
     statistic: str = "pstat",
+    method: str = "Nelder-Mead",
     interval_mode: str = None,
     interval_input=None,
 ) -> SpectralFitResult:
@@ -1445,6 +1734,7 @@ def run(
             session,
             model=model,
             statistic=statistic,
+            method=method,
         )
 
     elif mode == "time_resolved":
@@ -1452,6 +1742,7 @@ def run(
             session,
             model=model,
             statistic=statistic,
+            method=method,
             interval_mode=interval_mode,
             interval_input=interval_input,
         )
