@@ -157,30 +157,60 @@ def _get_default(config, keys, fallback):
 
 def _find_detector_files(burst_dir: Path):
 
-    """Find NaI and BGO TTE files in a burst directory.
+    """Find the newest NaI and BGO TTE file for each detector.
+
+    GBM trigger directories may contain multiple revisions of the same TTE
+    product, such as ``v00`` and ``v01``.  Only the highest available version
+    for each detector is returned so the same detector data are not processed
+    more than once.
 
     Args:
-        burst_dir (pathlib.Path): Directory containing downloaded GBM files.
+        burst_dir (pathlib.Path): Directory containing GBM TTE files.
 
     Returns:
-        tuple[list[pathlib.Path], list[pathlib.Path]]: Sorted NaI and BGO TTE
-            file paths.
+        tuple[list[pathlib.Path], list[pathlib.Path]]: Latest NaI and BGO TTE
+            file paths, with at most one file per detector.
+
     """
 
     files = sorted(burst_dir.glob("*"))
 
+    det_re = re.compile(
+        r"_tte_(n[0-9]|na|nb|b0|b1)_",
+        re.IGNORECASE,
+    )
+    version_re = re.compile(
+        r"_v(\d+)\.fit$",
+        re.IGNORECASE,
+    )
+
+    newest_by_detector = {}
+
+    for f in files:
+        det_match = det_re.search(f.name)
+
+        if not det_match:
+            continue
+
+        det = det_match.group(1).lower()
+
+        version_match = version_re.search(f.name)
+
+        if version_match:
+            version = int(version_match.group(1))
+        else:
+            version = -1
+
+        current = newest_by_detector.get(det)
+
+        if current is None or version > current[0]:
+            newest_by_detector[det] = (version, f)
+
     nai_files = []
     bgo_files = []
 
-    # Looks for _tte_n0_, _tte_na_, _tte_nb_, _tte_b0_, _tte_b1_
-    det_re = re.compile(r"_tte_(n[0-9]|na|nb|b0|b1)_", re.IGNORECASE)
-
-    for f in files:
-        m = det_re.search(f.name)
-        if not m:
-            continue
-
-        det = m.group(1).lower()
+    for det in sorted(newest_by_detector):
+        _, f = newest_by_detector[det]
 
         if det in ("b0", "b1"):
             bgo_files.append(f)
@@ -188,6 +218,72 @@ def _find_detector_files(burst_dir: Path):
             nai_files.append(f)
 
     return nai_files, bgo_files
+
+
+def event_time_from_met(burst_dir, event_met):
+
+    """Convert an absolute event MET to seconds relative to the GBM trigger.
+
+    The event must fall inside the time coverage of at least one TTE file in
+    the burst directory.  This guards against associating an untriggered
+    catalog event with the wrong parent trigger.
+
+    Args:
+        burst_dir (str or pathlib.Path): Directory containing the parent
+            trigger's TTE files.
+        event_met (float): Absolute Fermi MET of the catalog event.
+
+    Returns:
+        float: Event time in seconds relative to the parent GBM trigger.
+
+    Raises:
+        ValueError: If no usable triggered TTE file is available or if the
+            event MET falls outside the available TTE coverage.
+
+    """
+
+    burst_dir = Path(burst_dir)
+    event_met = float(event_met)
+
+    nai_files, bgo_files = _find_detector_files(burst_dir)
+    tte_files = nai_files + bgo_files
+
+    if not tte_files:
+        raise ValueError(
+            f"No TTE files found for MET conversion in {burst_dir}"
+        )
+
+    checked_ranges = []
+
+    for tte_file in tte_files:
+        tte = GbmTte.open(str(tte_file))
+
+        try:
+            if tte.trigtime is None:
+                continue
+
+            event_t0 = event_met - float(tte.trigtime)
+            tstart, tstop = tte.time_range
+
+            checked_ranges.append(
+                (
+                    tte_file.name,
+                    float(tte.trigtime),
+                    float(tstart),
+                    float(tstop),
+                )
+            )
+
+            if tstart <= event_t0 <= tstop:
+                return event_t0
+
+        finally:
+            tte.close()
+
+    raise ValueError(
+        f"Event MET {event_met} is not covered by the parent trigger TTE "
+        f"files in {burst_dir}. Checked ranges: {checked_ranges}"
+    )
 
 
 def configure_preprocess_defaults(burst_dir):
@@ -337,13 +433,15 @@ def load_preprocess_config(burst_dir):
     return cfg
 
 
-def run(burst_dir):
+def run(burst_dir, event_t0=0.0):
 
     """Preprocess one burst dataset for downstream analysis.
 
     Args:
         burst_dir (str or pathlib.Path): Directory containing the burst TTE
             files and associated defaults configuration.
+        event_t0 (float): Event center in seconds relative to the GBM trigger.
+            The default of 0.0 preserves the normal triggered-burst behavior.
 
     Returns:
         PreprocessResult | None: Merged source TTE data, detector-specific
@@ -361,7 +459,21 @@ def run(burst_dir):
 
     if cfg is None:
         return None
-    
+
+    event_t0 = float(event_t0)
+
+    source_time_range = [
+        event_t0 + cfg.src_t0,
+        event_t0 + cfg.src_t1,
+    ]
+
+    background_time_range = [
+        event_t0 + cfg.bkg_t0,
+        event_t0 + cfg.bkg_t1,
+    ]
+
+    print(f"Analysis event T0: {event_t0:.6f} s relative to trigger")
+
     # ---- Find detector files that were downloaded ----
     n_detect, b_detect = _find_detector_files(cfg.burst_dir)
 
@@ -393,13 +505,13 @@ def run(burst_dir):
 
         # Retain the full background energy range here so downstream background
         # fitting can apply the energy selection appropriate to each analysis.
-        bkgd = tte.slice_time([cfg.bkg_t0, cfg.bkg_t1])
+        bkgd = tte.slice_time(background_time_range)
         bkgd_list.append(bkgd)
 
         # source slice (time + energy)
         tte_src = (
             tte.slice_energy((cfg.nai_emin, cfg.nai_emax))
-               .slice_time([cfg.src_t0, cfg.src_t1])
+               .slice_time(source_time_range)
         )
         merge.append(tte_src)
 
@@ -416,7 +528,7 @@ def run(burst_dir):
         # source slice appended for merging
         tte_b_src = (
             tte_b.slice_energy((cfg.bgo_emin, cfg.bgo_emax))
-                 .slice_time([cfg.src_t0, cfg.src_t1])
+                 .slice_time(source_time_range)
         )
         merge.append(tte_b_src)
 

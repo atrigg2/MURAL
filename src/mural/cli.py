@@ -670,6 +670,78 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
         )
 
 
+def _batch_parent_trigger_candidates(manifest, row_index):
+
+    """Return nearby triggered rows that could contain a catalog event.
+
+    Untriggered magnetar events may occur either before or after the GBM
+    trigger within the same TTE readout.  Therefore both the nearest previous
+    and nearest following triggered catalog rows are returned as candidates.
+
+    Args:
+        manifest (pandas.DataFrame): Loaded catalog manifest.
+        row_index: Index of the catalog event row.
+
+    Returns:
+        list[str]: Candidate nine-digit trigger names in nearest-neighbor order.
+
+    """
+
+    row = manifest.loc[row_index]
+
+    if (
+        "trigger_name" in row.index
+        and not pd.isna(row["trigger_name"])
+    ):
+        trigger_name = str(row["trigger_name"]).strip()
+
+        if trigger_name:
+            return [trigger_name]
+
+    if "trigger_name" not in manifest.columns:
+        return []
+
+    position = manifest.index.get_loc(row_index)
+    candidates = []
+
+    previous_rows = manifest.iloc[:position]
+
+    previous_triggers = (
+        previous_rows["trigger_name"]
+        .dropna()
+        .astype("string")
+        .str.strip()
+    )
+
+    previous_triggers = previous_triggers[
+        previous_triggers != ""
+    ]
+
+    if not previous_triggers.empty:
+        candidates.append(str(previous_triggers.iloc[-1]))
+
+    following_rows = manifest.iloc[position + 1:]
+
+    following_triggers = (
+        following_rows["trigger_name"]
+        .dropna()
+        .astype("string")
+        .str.strip()
+    )
+
+    following_triggers = following_triggers[
+        following_triggers != ""
+    ]
+
+    if not following_triggers.empty:
+        following_trigger = str(following_triggers.iloc[0])
+
+        if following_trigger not in candidates:
+            candidates.append(following_trigger)
+
+    return candidates
+
+
 def _batch_burst_dir_from_trigger(trigger_name):
 
     """Return the expected local data directory for a trigger.
@@ -916,6 +988,69 @@ def run_batch_pipeline(
         if "dec" in manifest.columns:
             batch_row["input_dec"] = row["dec"]
 
+        parent_trigger_candidates = _batch_parent_trigger_candidates(
+            manifest,
+            row_index,
+        )
+
+        if not parent_trigger_candidates:
+            print(
+                " No candidate parent GBM trigger could be identified; "
+                "skipping this catalog event."
+            )
+            continue
+
+        if trigger_name is not None:
+            # A triggered catalog event always uses its own GBM trigger.
+            parent_trigger_name = parent_trigger_candidates[0]
+
+        else:
+            # An untriggered event may lie either before or after the GBM
+            # trigger.  Select the candidate whose real TTE coverage contains
+            # the catalog EventMET.
+            matching_parents = []
+
+            for candidate_trigger in parent_trigger_candidates:
+                candidate_data_dir = (
+                    Path("/GBMdata/triggers")
+                    / f"bn{candidate_trigger}"
+                )
+
+                if not candidate_data_dir.is_dir():
+                    continue
+
+                try:
+                    candidate_event_t0 = data_redux.event_time_from_met(
+                        candidate_data_dir,
+                        event_met,
+                    )
+                except ValueError:
+                    continue
+
+                matching_parents.append(
+                    (
+                        candidate_trigger,
+                        candidate_event_t0,
+                    )
+                )
+
+            if not matching_parents:
+                print(
+                    " No nearby GBM trigger has TTE coverage for "
+                    f"EventMET {event_met}; skipping this catalog event."
+                )
+                continue
+
+            # If more than one candidate happens to cover the event, prefer
+            # the trigger closest in time to the catalog EventMET.
+            matching_parents.sort(
+                key=lambda item: abs(item[1])
+            )
+
+            parent_trigger_name = matching_parents[0][0]
+
+        batch_row["parent_trigger_name"] = parent_trigger_name
+
         # Prefer manifest coordinates when provided so detector selection uses
         # the batch-supplied localization instead of relying on catalog lookup.
         localization_override = _localization_override_from_batch_row(row)
@@ -960,14 +1095,21 @@ def run_batch_pipeline(
 
         else:
             try:
+                source_data_dir = (
+                    Path("/GBMdata/triggers")
+                    / f"bn{parent_trigger_name}"
+                )
+
                 burst_dir = GRB_name.run_for_trigger(
-                    trigger_name,
+                    parent_trigger_name,
                     localization_override=localization_override,
                     use_bgo=(
                         batch_preprocess_config.use_bgo
                         if batch_preprocess_config is not None
                         else True
                     ),
+                    output_name=catalog_event_id,
+                    source_data_dir=source_data_dir,
                 )
             except GRB_name.MissingDetectorFilesError as exc:
                 _write_batch_missing_files_log(exc)
@@ -986,7 +1128,43 @@ def run_batch_pipeline(
             print(" Could not prepare burst data; skipping this burst.")
             continue
 
-        prep = data_redux.run(burst_dir)
+        if trigger_name is not None:
+            # Catalog events with their own GBM trigger use the normal
+            # trigger-centered time coordinate.
+            event_t0 = 0.0
+
+        elif event_met is not None:
+            # Untriggered catalog events share the preceding trigger's TTE
+            # readout, so convert the catalog MET to trigger-relative time.
+            try:
+                event_t0 = data_redux.event_time_from_met(
+                    burst_dir,
+                    event_met,
+                )
+            except ValueError as exc:
+                print(
+                    " Could not place untriggered catalog event "
+                    f"inside parent TTE data: {exc}"
+                )
+                continue
+
+        else:
+            print(
+                " Catalog event has neither a trigger name nor EventMET; "
+                "skipping."
+            )
+            continue
+
+        batch_row["event_t0"] = event_t0
+
+        print(f" parent_trigger_name: {parent_trigger_name}")
+        print(f" analysis_event_t0: {event_t0:.6f} s")
+
+        prep = data_redux.run(
+            burst_dir,
+            event_t0=event_t0,
+        )
+
         if not prep:
             print(" Data reduction failed; skipping this burst.")
             continue
@@ -1154,7 +1332,11 @@ def main():
         print(manifest)
         print(manifest.dtypes)
 
-        first_burst_dir = _batch_burst_dir_from_row(manifest.iloc[0])
+        first_burst_dir = (
+            Path("OUT_DIR")
+            / "batch_setup"
+            / "data"
+        )
 
         print("\nBatch preprocess inputs")
         print(

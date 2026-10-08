@@ -312,7 +312,57 @@ def ensure_detector_files(trig_finder, burst_dir, selected_detectors, selection_
         )
 
 
-def run(user_input=None, localization_override=None, use_bgo=True):
+def _link_existing_trigger_data(source_dir, burst_dir):
+
+    """Link existing GBM trigger products into an analysis data directory.
+
+    Existing files in the destination are left untouched.  The source archive
+    is treated as read-only; MURAL writes all analysis products under its own
+    output directory.
+
+    Args:
+        source_dir (str or pathlib.Path): Existing GBM trigger-data directory.
+        burst_dir (str or pathlib.Path): Event-specific MURAL data directory.
+
+    """
+
+    source_dir = Path(source_dir)
+    burst_dir = Path(burst_dir)
+
+    if not source_dir.is_dir():
+        raise FileNotFoundError(
+            f"Existing trigger-data directory not found: {source_dir}"
+        )
+
+    burst_dir.mkdir(parents=True, exist_ok=True)
+
+    linked_count = 0
+
+    for source_file in source_dir.iterdir():
+        if not source_file.is_file():
+            continue
+
+        destination = burst_dir / source_file.name
+
+        if destination.exists() or destination.is_symlink():
+            continue
+
+        destination.symlink_to(source_file.resolve())
+        linked_count += 1
+
+    print(
+        f"Linked {linked_count} existing GBM file(s) from "
+        f"{source_dir} into {burst_dir}."
+    )
+
+
+def run(
+    user_input=None,
+    localization_override=None,
+    use_bgo=True,
+    output_name=None,
+    source_data_dir=None,
+):
 
     """Prepare one GBM trigger for downstream analysis.
 
@@ -348,6 +398,11 @@ def run(user_input=None, localization_override=None, use_bgo=True):
 
     grb_full_name = f'GRB{user_input}'
     GBM_id = f'bn{user_input}'
+
+    if output_name is None:
+        output_name = grb_full_name
+    else:
+        output_name = str(output_name).strip()
 
     print(f'GRB full name: {grb_full_name}')
 
@@ -424,10 +479,16 @@ def run(user_input=None, localization_override=None, use_bgo=True):
     base_dir = Path("OUT_DIR")
     base_dir.mkdir(exist_ok=True)
 
-    burst_dir = base_dir / grb_full_name / 'data'
+    burst_dir = base_dir / output_name / 'data'
     burst_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Using directory: {burst_dir.resolve()}")
+
+    if source_data_dir is not None:
+        _link_existing_trigger_data(
+            source_data_dir,
+            burst_dir,
+        )
 
     if not file_exists(burst_dir, file_type="trigdat"):
         print("Downloading TRIGDAT file...")
@@ -573,6 +634,8 @@ def run_for_trigger(
     trigger_name,
     localization_override=None,
     use_bgo=True,
+    output_name=None,
+    source_data_dir=None,
 ):
 
     """Prepare one GBM trigger without interactive input.
@@ -606,4 +669,6 @@ def run_for_trigger(
         trigger_name,
         localization_override=localization_override,
         use_bgo=use_bgo,
+        output_name=output_name,
+        source_data_dir=source_data_dir,
     )
