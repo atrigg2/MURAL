@@ -879,11 +879,36 @@ def run_batch_pipeline(
     batch_rows = []    
 
     for row_index, row in manifest.iterrows():
-        trigger_name = row["trigger_name"]
+        trigger_name = None
+
+        if "trigger_name" in row.index and not pd.isna(row["trigger_name"]):
+            trigger_name = str(row["trigger_name"]).strip()
+
+        event_met = None
+        if "event_met" in row.index and not pd.isna(row["event_met"]):
+            event_met = float(row["event_met"])
+
+        event_utc = None
+        if "event_utc" in row.index and not pd.isna(row["event_utc"]):
+            event_utc = str(row["event_utc"]).strip()
+
+        # A catalog row is the fundamental event record.  The row index keeps
+        # distinct events separate even when their rounded EventMET values are
+        # identical or when several events share one GBM trigger/readout.
+        catalog_event_id = f"catalog_{int(row_index):04d}"
 
         batch_row = {
+            "catalog_event_id": catalog_event_id,
+            "event_met": event_met,
+            "event_utc": event_utc,
             "trigger_name": trigger_name,
         }
+
+        if "saturated" in manifest.columns:
+            batch_row["input_saturated"] = bool(row["saturated"])
+
+        if "most_probable_source" in manifest.columns:
+            batch_row["input_source"] = row["most_probable_source"]
 
         if "ra" in manifest.columns:
             batch_row["input_ra"] = row["ra"]
@@ -900,8 +925,11 @@ def run_batch_pipeline(
             batch_row["localization_ra"] = localization_override["ra"]
             batch_row["localization_dec"] = localization_override["dec"]
 
-        print("\nBatch burst:")
+        print("\nBatch event:")
+        print(f" catalog_event_id: {catalog_event_id}")
         print(f" row_index: {row_index}")
+        print(f" event_met: {event_met}")
+        print(f" event_utc: {event_utc}")
         print(f" trigger_name: {trigger_name}")
 
         if "ra" in manifest.columns and "dec" in manifest.columns:
