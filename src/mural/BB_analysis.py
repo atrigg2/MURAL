@@ -9,13 +9,14 @@ analyses.
 """
 
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
+import numpy as np
 import sys
 import threading
 import time
 
 from astropy.stats import bayesian_blocks, Events
-from gdt.core.binning.unbinned import bin_by_time
+from gdt.core.binning.unbinned import bin_by_edges
 
 from .config_loader import (
     load_burst_timing_config,
@@ -43,6 +44,8 @@ class BBResult:
     counts: List[float]
     p0: float
     dt: float
+    duration_edges: Optional[List[float]] = None
+    event_source: str = "legacy_merged"
 
 
 def _get_default(config, keys, fallback):
@@ -191,27 +194,52 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
 
     p0 = float(_get_default(timing_config, ["bayesian_blocks", "tte", "p0"], p0))
     dt = float(_get_default(timing_config, ["bayesian_blocks", "tte", "dt"], dt))
-    
-    tte_merge = prep.merged_tte
-    t = tte_merge.data.times
 
-    # Bin the merged event stream at the configured timing resolution before
-    # running Bayesian Blocks. This substantially reduces the computational
-    # cost relative to operating directly on every individual event time.
-    bb_phaii = tte_merge.to_phaii(
-        bin_by_time,
-        dt,
-        time_ref=0.0,
-    )
-    bb_lc = bb_phaii.to_lightcurve()
 
-    bb_times = 0.5 * (bb_lc.lo_edges + bb_lc.hi_edges)
-    bb_counts = bb_lc.counts.astype(int)
+    timing_detectors = prep.timing_detectors
+    sources = [det.source_tte for det in timing_detectors]
+    backgrounds = [det.background_tte for det in timing_detectors]
+    if not sources:
+        raise RuntimeError("BB requires at least one timing detector")
+    if not np.isfinite(dt) or dt <= 0 or not (0 < p0 < 1):
+        raise ValueError("BB requires dt > 0 and 0 < p0 < 1")
 
-    # Preserve the change-point penalty corresponding to the original
-    # unbinned event population even though the Bayesian-Blocks optimization
-    # is performed on the binned event counts.
-    unbinned_ncp_prior = Events(p0=p0).compute_ncp_prior(len(t))
+    times_by_detector = []
+    names = set()
+    for det, source, background in zip(timing_detectors, sources, backgrounds):
+        name = det.spec.name.lower()
+        source_name = str(source.detector() if callable(source.detector)
+                          else source.detector).lower()
+        other = str(background.detector() if callable(background.detector)
+                    else background.detector).lower()
+        if name != source_name or name != other or name in names:
+            raise RuntimeError("BB timing source/background detector mismatch")
+        names.add(name)
+        times = np.asarray(source.data.times, dtype=float)
+        if times.ndim != 1 or not np.all(np.isfinite(times)):
+            raise RuntimeError("BB invalid detector event times")
+        times_by_detector.append(times)
+
+    populated = [t for t in times_by_detector if t.size]
+    if not populated:
+        raise RuntimeError("BB has no selected NaI events")
+
+    n_events = sum(t.size for t in times_by_detector)
+    first = int(np.floor(min(t.min() for t in populated) / dt))
+    last = int(np.floor(max(t.max() for t in populated) / dt)) + 1
+    if not 2 <= last - first <= 1_000_000:
+        raise RuntimeError("BB fine-grid bin count out of range")
+
+    grid = np.arange(first, last + 1, dtype=np.int64) * dt
+    bb_counts = np.zeros(last - first, dtype=np.int64)
+    for times in times_by_detector:
+        bb_counts += np.histogram(times, bins=grid)[0]
+
+    if int(bb_counts.sum()) != n_events:
+        raise RuntimeError("BB lost events during detector binning")
+
+    bb_times = (grid[:-1] + grid[1:]) / 2
+    unbinned_ncp_prior = Events(p0=p0).compute_ncp_prior(n_events)
 
     edges = _bayesian_blocks_with_progress(
         bb_times,
@@ -219,28 +247,66 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
         unbinned_ncp_prior,
     )
 
+
+    edges = np.asarray(edges, dtype=float)
+    if edges.ndim != 1 or edges.size < 2:
+        raise RuntimeError("BB did not return a valid interval")
+
+    # BB operates on bin centers; use complete endpoint bins.
+    edges[0], edges[-1] = grid[0], grid[-1]
+    if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
+        raise RuntimeError("BB edges are not increasing")
+
+    block_counts = np.zeros(len(edges) - 1, dtype=np.int64)
+    block_exposure = np.zeros(len(edges) - 1, dtype=float)
+
+    for times, background in zip(times_by_detector, backgrounds):
+        block_counts += np.histogram(times, bins=edges)[0]
+
+        # Full-energy detector TTE retains all relevant deadtime.
+        phaii = background.to_phaii(bin_by_edges, edges)
+        exposure = np.asarray(phaii.data.exposure, dtype=float)
+        lo = np.asarray(phaii.data.tstart, dtype=float)
+        hi = np.asarray(phaii.data.tstop, dtype=float)
+
+        if (exposure.shape != block_exposure.shape
+                or lo.shape != block_exposure.shape
+                or hi.shape != block_exposure.shape
+                or not np.allclose(lo, edges[:-1], atol=1e-9, rtol=0)
+                or not np.allclose(hi, edges[1:], atol=1e-9, rtol=0)
+                or not np.all(np.isfinite(exposure))
+                or np.any(exposure < 0)
+                or np.any(exposure > np.diff(edges) + 1e-8)):
+            raise RuntimeError("BB invalid detector exposure")
+
+        block_exposure += exposure
+
+    if int(block_counts.sum()) != n_events:
+        raise RuntimeError("BB block counts do not conserve photons")
+    if np.any(block_exposure <= 0):
+        raise RuntimeError("BB has nonpositive summed detector exposure")
+
+    counts = block_counts.astype(int).tolist()
+    rates = (block_counts / block_exposure).tolist()
+
     print("\nBayesian Block edges:")
     for i, edge in enumerate(edges):
         print(f"  edge[{i}] = {edge:.6f}")
+    print(f"BB timing-detector events: {n_events}; detectors: {len(sources)}")
 
-    rates = []
-    counts = []
-
-    # Normalize block counts by recorded exposure rather than wall-clock width
-    # so detector dead time is reflected in the reported count rates.
-    for j in range(len(edges) - 1):
-        lc = bb_phaii.to_lightcurve(time_range=(edges[j], edges[j + 1]))
-        sum_cnts = lc.counts.sum()
-        sum_exps = lc.exposure.sum()
-        rates.append(sum_cnts / sum_exps if sum_exps > 0 else 0.0)
-        counts.append(sum_cnts)
-
+    timing_groups = {det.spec.background_group for det in timing_detectors}
+    source_label = (
+        "nai_detector_resolved" if timing_groups == {"nai"}
+        else "detector_resolved"
+    )
     result = BBResult(
         edges=list(edges),
         rates=rates,
         counts=counts,
         p0=p0,
         dt=dt,
+        duration_edges=list(edges),
+        event_source=source_label,
     )
 
     # Preserve other timing sections while recording the exact TTE Bayesian-
@@ -249,6 +315,8 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
     timing_config["bayesian_blocks"]["tte"] = {
         "p0": result.p0,
         "dt": result.dt,
+        "event_source": result.event_source,
+        "source_events": int(n_events),
     }
 
     save_burst_timing_config(prep.config.burst_dir, timing_config)

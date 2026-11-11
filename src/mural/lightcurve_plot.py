@@ -1,7 +1,7 @@
 """Create light-curve products for transient timing analysis.
 
-This module builds binned light curves from the merged TTE event data and
-optionally overlays fitted background models and Bayesian-Block rates. Fitted
+This module builds binned light curves from individual prepared detector
+TTE streams and optionally overlays fitted backgrounds and Bayesian Blocks. Fitted
 backgrounds are interpolated onto the plotted light-curve time grid before
 being passed to the GDT plotting interface.
 
@@ -18,7 +18,10 @@ import numpy as np
 
 from gdt.core.background.fitter import BackgroundRates
 from gdt.core.binning.unbinned import bin_by_time
+from gdt.core.data_primitives import TimeBins
 from gdt.core.plot.lightcurve import Lightcurve
+
+from .config_loader import burst_output_dir_from_data_dir
 
 
 @dataclass
@@ -27,8 +30,8 @@ class LightcurvePlotResult:
     """Store the products created by the light-curve plotting workflow.
 
     Attributes:
-        phaii: Binned PHAII data created from the merged TTE events.
-        data_lc: Data light curve derived from the PHAII object.
+        phaii: Single-detector PHAII for one-detector selection, else None.
+        data_lc: Exposure-aware summed detector light curve.
         lc_bkgd: Background light curve used for plotting, if requested.
         plotter: GDT light-curve plotting object.
         mode (str): Plotting mode used for the generated figure.
@@ -43,7 +46,7 @@ class LightcurvePlotResult:
 
 def _build_data_lightcurve(session, bin_rate: float, time_ref: float = 0.0):
 
-    """Build a binned light curve from the merged TTE event data.
+    """Build a binned light curve from selected per-detector TTE streams.
 
     Args:
         session (dict): Shared analysis state containing the preprocessing
@@ -52,14 +55,61 @@ def _build_data_lightcurve(session, bin_rate: float, time_ref: float = 0.0):
         time_ref (float): Reference time used to align the bin edges.
 
     Returns:
-        tuple: The binned PHAII object and its corresponding light curve.
+        tuple: Optional single-detector PHAII and summed rate light curve.
     """
 
     prep = session["prep"]
-    tte_merge = prep.merged_tte
-
-    phaii = tte_merge.to_phaii(bin_by_time, bin_rate, time_ref=time_ref)
-    data_lc = phaii.to_lightcurve()
+    detectors = list(prep.prepared_detectors)
+    if not detectors:
+        raise RuntimeError("No selected detector sources for lightcurve plotting")
+    phaiis = [det.source_tte.to_phaii(
+        bin_by_time, bin_rate, time_ref=time_ref
+    ) for det in detectors]
+    lightcurves = [phaii.to_lightcurve() for phaii in phaiis]
+    # Detector TTE streams can begin/end on different photon bins. Reproject
+    # each native count/exposure grid onto their shared interval, respecting
+    # fractional edge bins instead of assuming identical detector binning.
+    start = max(float(lc.lo_edges[0]) for lc in lightcurves)
+    stop = min(float(lc.hi_edges[-1]) for lc in lightcurves)
+    if not start < stop:
+        raise ValueError("Selected detector light curves have no common interval")
+    boundaries = [start, stop]
+    for lc in lightcurves:
+        boundaries.extend(float(x) for x in lc.lo_edges
+                          if start < x < stop)
+        boundaries.extend(float(x) for x in lc.hi_edges
+                          if start < x < stop)
+    grid_edges = np.unique(np.round(boundaries, decimals=10))
+    if grid_edges.size < 2 or np.any(np.diff(grid_edges) <= 0):
+        raise ValueError("Invalid shared detector light-curve grid")
+    rates, exposures = [], []
+    for lc in lightcurves:
+        native_edges = np.r_[lc.lo_edges[0], lc.hi_edges]
+        native_counts = np.asarray(lc.counts, dtype=float)
+        native_exposure = np.asarray(lc.exposure, dtype=float)
+        if (len(native_edges) != len(native_counts) + 1 or
+            np.any(np.diff(native_edges) <= 0) or
+            np.any(native_exposure < 0)):
+            raise ValueError("Invalid per-detector light-curve data")
+        count_cdf = np.r_[0., np.cumsum(native_counts)]
+        exposure_cdf = np.r_[0., np.cumsum(native_exposure)]
+        counts = np.diff(np.interp(grid_edges, native_edges, count_cdf))
+        exposure = np.diff(np.interp(grid_edges, native_edges, exposure_cdf))
+        if np.any(exposure <= 0):
+            raise ValueError("Nonpositive detector exposure in common interval")
+        rates.append(counts / exposure)
+        exposures.append(exposure)
+    # GDT TimeBins carries one exposure curve; choose a common positive
+    # exposure so its displayed data rate is exactly the sum of individual
+    # detector rates despite unequal detector deadtimes. Display-only product.
+    plot_exposure = np.min(np.stack(exposures), axis=0)
+    plot_counts = np.sum(rates, axis=0) * plot_exposure
+    data_lc = TimeBins(
+        plot_counts, grid_edges[:-1], grid_edges[1:], plot_exposure
+    )
+    # A merged PHAII is not meaningful for per-detector exposure; return a
+    # single detector PHAII for compatibility only when exactly one exists.
+    phaii = phaiis[0] if len(phaiis) == 1 else None
     return phaii, data_lc
 
 
@@ -147,22 +197,15 @@ def _build_summed_background(session, data_lc):
 
         return interpolated_rates, interpolated_unc
 
-    nai_rates, nai_unc = interpolate_background(
-        bkgd_result.nai.integrated_background
-    )
-
-    rates = nai_rates
-    rate_unc = nai_unc
-
-    # When a BGO background is available, combine the detector-group rates
-    # and add their independent statistical uncertainties in quadrature.
-    if bkgd_result.bgo is not None:
-        bgo_rates, bgo_unc = interpolate_background(
-            bkgd_result.bgo.integrated_background
-        )
-
-        rates = nai_rates + bgo_rates
-        rate_unc = np.sqrt(nai_unc**2 + bgo_unc**2)
+    groups = list(bkgd_result.groups.values())
+    if not groups:
+        raise ValueError("No fitted background groups are available")
+    group_rates, group_uncertainties = zip(*[
+        interpolate_background(group.integrated_background)
+        for group in groups
+    ])
+    rates = np.sum(group_rates, axis=0)
+    rate_unc = np.sqrt(np.sum(np.square(group_uncertainties), axis=0))
 
     # The background has already been integrated over energy, so retain a
     # single placeholder energy channel while preserving the plotted time grid.
@@ -277,8 +320,9 @@ def run(session, mode: str, bin_rate: Optional[float] = None, time_ref: float = 
         raise ValueError(
             "mode must be one of: 'with_background', 'without_background', 'with_background_and_bb'"
         )
-    burst_name = Path(prep.config.burst_dir).parent.name
-    outdir = Path(prep.config.burst_dir).parent / "lightcurve_plots"
+    burst_root = burst_output_dir_from_data_dir(prep.config.burst_dir)
+    burst_name = burst_root.name
+    outdir = burst_root / "lightcurve_plots"
     outdir.mkdir(parents=True, exist_ok=True)
 
     outfile = outdir / f"{burst_name}_{mode}.png"

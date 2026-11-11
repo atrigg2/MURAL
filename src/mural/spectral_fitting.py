@@ -21,9 +21,6 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 
-from gdt.missions.fermi.gbm.tte import GbmTte
-from gdt.missions.fermi.gbm.collection import GbmDetectorCollection
-from gdt.missions.fermi.gbm.response import GbmRsp, GbmRsp2
 
 from gdt.core.plot.model import ModelFit
 from gdt.core.binning.unbinned import bin_by_time
@@ -41,11 +38,14 @@ from gdt.core.spectra.functions import (
     SuperFunction,
 )
 
+from .missions import get_adapter
+
 from .config_loader import (
     load_burst_defaults,
     load_burst_spectral_config,
     save_burst_spectral_config,
     burst_spectral_config_path,
+    burst_output_dir_from_data_dir,
 )
 
 @dataclass
@@ -66,6 +66,8 @@ class SpectralFitResult:
         parameters: Best-fit parameter values and uncertainties.
         fluence: Photon- and energy-fluence estimates and uncertainties.
         gof: Goodness-of-fit result for an individual spectral fit.
+        optimizer_success: GDT optimizer convergence flag; not scientific certification.
+        optimizer_message: Message returned by the optimizer.
     """
 
     mode: str
@@ -79,6 +81,10 @@ class SpectralFitResult:
     parameters: Any = None
     fluence: Any = None
     gof: Any = None
+    method_name: str = None
+    quality_flags: Any = None
+    optimizer_success: bool = None
+    optimizer_message: str = None
 
 
 def _get_model(model: str):
@@ -179,7 +185,7 @@ def _get_fit_method(method: str):
 
     if method_key == "nelder-mead":
         return "Nelder-Mead", {
-            "maxiter": 5000,
+            "maxiter": 10000,
         }
 
     elif method_key == "tnc":
@@ -189,7 +195,7 @@ def _get_fit_method(method: str):
 
     elif method_key == "slsqp":
         return "SLSQP", {
-            "maxiter": 1000,
+            "maxiter": 10000,
         }
 
     else:
@@ -199,104 +205,39 @@ def _get_fit_method(method: str):
         )
 
 
-def _find_tte_and_rsp2_files(burst_dir: Path):
+def _load_detector_collections(burst_dir: Path, use_bgo: bool = True,
+                               detector_specs=None):
+    """Load exactly the mission-selected detector files and responses.
 
-    """Match detector TTE files with their response files.
-
-    Args:
-        burst_dir (pathlib.Path): Directory containing GBM burst data products.
-
-    Returns:
-        tuple: Sorted detector names, detector-to-TTE mapping, and
-            detector-to-response mapping.
+    `detector_specs` is the primary interface. The inventory-based fallback
+    supports legacy direct callers but never selects CTIME responses.
     """
+    from .missions.fermi_gbm.inventory import inventory_detectors
+    from .missions.fermi_gbm.adapter import build_detector_specs
+    from .missions.fermi_gbm.settings import GBM_NAI_DETECTORS, GBM_BGO_DETECTORS
 
-    files = sorted(burst_dir.glob("*"))
-    tte_map = {}
-    rsp2_map = {}
+    if detector_specs is None:
+        inventory = inventory_detectors(Path(burst_dir))
+        order = [name for name in GBM_NAI_DETECTORS + GBM_BGO_DETECTORS
+                 if name in inventory]
+        detector_specs = build_detector_specs(inventory, order)
 
-    det_re = re.compile(r"_(n[0-9]|na|nb|b0|b1)_", re.IGNORECASE)
-
-    for f in files:
-        m = det_re.search(f.name)
-        if not m:
-            continue
-
-        det = m.group(1).lower()
-        name = f.name.lower()
-
-        if "_tte_" in name:
-            tte_map[det] = f
-        elif name.endswith(".rsp2") or name.endswith(".rsp"):
-            rsp2_map[det] = f
-
-    # Retain only detectors that have both event data and a matching response,
-    # since both products are required for spectral fitting.
-    common = sorted(set(tte_map) & set(rsp2_map))
-
-    return common, tte_map, rsp2_map
-
-
-def _load_detector_collections(burst_dir: Path, use_bgo: bool = True):
-
-    """Load matched TTE and response files into detector collections.
-
-    Args:
-        burst_dir (pathlib.Path): Directory containing GBM burst data products.
-        use_bgo (bool): Whether BGO detectors may be included.
-
-    Returns:
-        tuple: Detector names, TTE detector collection, and response
-            detector collection.
-
-    Raises:
-        RuntimeError: If no matched detector pairs are found or an unsupported
-            response-file type is encountered.
-    """
-
-    detectors, tte_map, rsp2_map = _find_tte_and_rsp2_files(burst_dir)
-
+    specs = list(detector_specs)
     if not use_bgo:
-        detectors = [
-            det
-            for det in detectors
-            if det not in ("b0", "b1")
-        ]
-        print("BGO data disabled; excluding BGO detector files from spectral fitting.")
+        specs = [spec for spec in specs if spec.background_group != "bgo"]
+    if not specs:
+        raise RuntimeError("No selected detectors for spectral analysis")
 
-    if not detectors:
-        raise RuntimeError(
-            f"No matched TTE/response detector pairs found in {burst_dir}"
-        )
+    names = [spec.name for spec in specs]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate selected spectral detectors")
 
-    tte_objs = [
-        GbmTte.open(str(tte_map[det]))
-        for det in detectors
-    ]
+    adapter = get_adapter(specs[0])
+    if any((spec.mission, spec.instrument) !=
+           (specs[0].mission, specs[0].instrument) for spec in specs):
+        raise ValueError("A spectral fit must use one registered mission adapter")
+    return adapter.open_spectral_collections(specs)
 
-    rsp2_objs = []
-
-    for det in detectors:
-        rsp_path = rsp2_map[det]
-        name = rsp_path.name.lower()
-
-        if name.endswith(".rsp2"):
-            rsp2_objs.append(GbmRsp2.open(str(rsp_path)))
-        elif name.endswith(".rsp"):
-            rsp2_objs.append(GbmRsp.open(str(rsp_path)))
-        else:
-            raise RuntimeError(f"Unsupported response file type: {rsp_path}")
-
-    tte_files = GbmDetectorCollection.from_list(
-        tte_objs,
-        names=detectors,
-    )
-    rsp_files = GbmDetectorCollection.from_list(
-        rsp2_objs,
-        names=detectors,
-    )
-
-    return detectors, tte_files, rsp_files
 
 
 def _time_integrated_interval_from_bb(session) -> Tuple[float, float]:
@@ -353,7 +294,7 @@ def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_
 
     # Save plots beside the actual burst dataset rather than under a shared
     # hard-coded output root, preserving per-dataset output isolation.
-    burst_root = Path(cfg.burst_dir).expanduser().resolve().parent
+    burst_root = burst_output_dir_from_data_dir(cfg.burst_dir)
     outdir = (
         burst_root
         / "spectral_fit_plots"
@@ -621,6 +562,113 @@ def _print_fit_parameters(fitter, spectral_model, confidence_level=0.9):
         parameter_records.append(record)
 
     return parameter_records
+
+
+def _get_optimizer_convergence(fitter):
+    """Return GDT's optimizer status and message (not a GOF assessment)."""
+    success = getattr(fitter, "success", None)
+    message = getattr(fitter, "message", None)
+    return (
+        None if success is None else bool(success),
+        None if message is None else str(message),
+    )
+
+
+def _spectral_fit_quality_flags(
+    parameters, fluence, fit_energy_max=None, *,
+    fit_energy_min=None, spectral_model=None,
+):
+    """Flag suspicious fits without rejecting or automatically refitting them.
+
+    GDT model bounds are consulted for *free* parameters only. These are
+    diagnostic flags, not claims about calibrated confidence intervals or GOF.
+    Existing uncertainty and sampled-fluence checks are unchanged.
+    """
+    flags = []
+
+    def add(flag):
+        if flag not in flags:
+            flags.append(flag)
+
+    # GDT's fitted parameter vector contains only the free model parameters.
+    # Exclude fixed parameters (e.g., Comptonized Epiv) before matching bounds.
+    free_bounds = []
+    if spectral_model is not None:
+        free = getattr(spectral_model, "free", None)
+        lower = getattr(spectral_model, "min_values", None)
+        upper = getattr(spectral_model, "max_values", None)
+        if (free is not None and lower is not None and upper is not None
+                and len(free) == len(lower) == len(upper)):
+            free_bounds = [
+                (lo, hi) for is_free, lo, hi in zip(free, lower, upper)
+                if is_free
+            ]
+    if len(free_bounds) != len(parameters or []):
+        free_bounds = []  # Never associate a bound with the wrong parameter.
+
+    for i, param in enumerate(parameters or []):
+        name = str(param.get("name", "parameter"))
+        value = param.get("value")
+        if value is None or not np.isfinite(float(value)):
+            add("nonfinite_parameter_value")
+        if name == "Epeak" and value is not None:
+            value = float(value)
+            if value <= 0:
+                add("nonpositive_epeak")
+            if (fit_energy_min is not None and np.isfinite(value)
+                    and value < float(fit_energy_min)):
+                add("epeak_below_fit_band")
+            if (fit_energy_max is not None and np.isfinite(value)
+                    and value > 100.0 * float(fit_energy_max)):
+                add("epeak_far_above_fit_band")
+
+        if free_bounds and value is not None and np.isfinite(float(value)):
+            lo, hi = free_bounds[i]
+            if np.isfinite(float(lo)) and np.isclose(
+                float(value), float(lo), rtol=1e-7, atol=1e-12,
+            ):
+                add(f"parameter_at_lower_bound:{name}")
+            if np.isfinite(float(hi)) and np.isclose(
+                float(value), float(hi), rtol=1e-7, atol=1e-12,
+            ):
+                add(f"parameter_at_upper_bound:{name}")
+
+        for field in ("err_minus", "err_plus"):
+            error = param.get(field)
+            if error is None:
+                add("missing_parameter_uncertainty")
+            elif not np.isfinite(float(error)) or float(error) < 0:
+                add("invalid_parameter_uncertainty")
+
+    if fluence is None:
+        add("fluence_unavailable")
+    else:
+        for kind in ("photon", "energy"):
+            field = f"{kind}_fluence"
+            value = fluence.get(field)
+            if value is None or not np.isfinite(float(value)) or float(value) <= 0:
+                add("invalid_fluence")
+            for suffix in ("err_minus", "err_plus"):
+                error = fluence.get(f"{field}_{suffix}")
+                if error is None or not np.isfinite(float(error)) or float(error) < 0:
+                    add("invalid_fluence_uncertainty")
+
+    return flags
+
+
+def _print_spectral_quality_warning(flags, method_name):
+    """Surface suspicious fit results with an actionable alternative method."""
+    if not flags:
+        return
+    alternatives = ", ".join(
+        name for name in ("Nelder-Mead", "TNC", "SLSQP")
+        if name != method_name
+    )
+    print("\nWARNING: Spectral fit may be unconstrained or unreliable.")
+    print("  Flags: " + ", ".join(flags))
+    print(f"  Consider repeating with another optimizer ({alternatives})")
+    print("  and compare fit statistic, parameters, and uncertainties.")
+    print("  No automatic retry was performed; this fit is not certified.")
 
 
 def _print_fluence(
@@ -965,6 +1013,9 @@ def _save_spectral_fit_config(
     fluence,
     gof,
     plot_path,
+    quality_flags=None,
+    optimizer_success=None,
+    optimizer_message=None,
 ):
 
     """Save one spectral-fit result to the burst spectral configuration.
@@ -1002,6 +1053,8 @@ def _save_spectral_fit_config(
         "statistic": statistic_name,
         "method": method_name,
         "fit_options": dict(fit_options),
+        "optimizer_success": optimizer_success,
+        "optimizer_message": optimizer_message,
         "source_interval": _range_to_yaml(src_range),
         "background_intervals": [
             [float(cfg.bkg_t0), float(bb_edges[1]) - 0.5],
@@ -1016,6 +1069,12 @@ def _save_spectral_fit_config(
         "dof": int(fitter.dof),
         "parameters": parameters,
         "fluence": _fluence_to_yaml(fluence),
+        "quality_flags": list(quality_flags or []),
+        "quality_suggestion": (
+            "Try another spectral fit method and compare fit statistic, "
+            "parameters, and uncertainties."
+            if quality_flags else None
+        ),
         "goodness_of_fit": _gof_to_yaml(gof),
         "plot": str(plot_path) if plot_path is not None else None,
     }
@@ -1078,6 +1137,8 @@ def _save_best_fit_comparison_config(
         "source_interval": _range_to_yaml(src_range),
         "candidates": {
             "powerlaw": {
+                "optimizer_success": powerlaw_result.optimizer_success,
+                "optimizer_message": powerlaw_result.optimizer_message,
                 "fit_statistic": float(powerlaw_result.fitter.statistic),
                 "dof": int(powerlaw_result.fitter.dof),
                 "goodness_of_fit": _gof_to_yaml(
@@ -1085,6 +1146,8 @@ def _save_best_fit_comparison_config(
                 ),
             },
             "comptonized": {
+                "optimizer_success": comptonized_result.optimizer_success,
+                "optimizer_message": comptonized_result.optimizer_message,
                 "fit_statistic": float(comptonized_result.fitter.statistic),
                 "dof": int(comptonized_result.fitter.dof),
                 "goodness_of_fit": _gof_to_yaml(
@@ -1092,6 +1155,8 @@ def _save_best_fit_comparison_config(
                 ),
             },
             "band": {
+                "optimizer_success": band_result.optimizer_success,
+                "optimizer_message": band_result.optimizer_message,
                 "fit_statistic": float(band_result.fitter.statistic),
                 "dof": int(band_result.fitter.dof),
                 "goodness_of_fit": _gof_to_yaml(
@@ -1126,7 +1191,8 @@ def _fit_time_integrated_single_model(
     model: str,
     statistic: str,
     src_range: Tuple[float, float] = None,
-    method: str = "Nelder-Mead",
+    method: str = "TNC",
+    fluence_energy_range=None,
 ) -> SpectralFitResult:
 
     """Fit one spectral model over a single source interval.
@@ -1171,6 +1237,7 @@ def _fit_time_integrated_single_model(
     detectors, tte_files, rsp_files = _load_detector_collections(
         burst_dir,
         use_bgo=cfg.use_bgo,
+        detector_specs=prep.detector_specs,
     )
 
     print("Time-integrated spectral analysis")
@@ -1180,65 +1247,36 @@ def _fit_time_integrated_single_model(
     print(f"Interval:  ({src_range[0]:.6f}, {src_range[1]:.6f})")
     print(f"Detectors: {', '.join(detectors)}")
 
-    # --- Detector-specific PHAIIs for spectral fitting ---
-    phaiis = []
-    rsps = []
+    # The mission adapter constructs each detector's PHA and DRM with the
+    # corresponding DetectorSpec.energy_range, not global NaI/BGO defaults.
+    selected_specs = [spec for spec in prep.detector_specs
+                      if spec.name in detectors]
+    if [spec.name for spec in selected_specs] != list(detectors):
+        raise ValueError("Spectral detector order is inconsistent with preprocessing")
+    phas, rsps = get_adapter(selected_specs[0]).build_spectral_fit_products(
+        selected_specs, tte_files, rsp_files,
+        src_range=src_range,
+        background_range=(cfg.bkg_t0, cfg.bkg_t1),
+        event_t0=prep.event_t0,
+        bin_rate=bb_result.dt,
+    )
 
-    for tte_file, rsp_file in zip(tte_files, rsp_files):
-        tte_ts = tte_file.slice_time([cfg.bkg_t0, cfg.bkg_t1])
-        tte_phaii = tte_ts.to_phaii(bin_by_time, bb_result.dt, time_ref=0.0)
-        phaiis.append(tte_phaii)
-
-        # RSP2 files contain time-dependent responses, so extract the DRM at the
-        # analysis reference time; single-response RSP files can be used directly.
-        if hasattr(rsp_file, "extract_drm"):
-            rsps.append(rsp_file.extract_drm(atime=0.0))
-        else:
-            rsps.append(rsp_file)
-
-    files = GbmDetectorCollection.from_list(phaiis, names=detectors)
-    rsps = GbmDetectorCollection.from_list(rsps, names=detectors)
-
-    # Reuse the detector-specific background models produced by the dedicated
-    # background-fitting stage rather than fitting backgrounds again here.
     bkgd_result = session.get("bkgd_fit")
-
     if bkgd_result is None:
-        raise ValueError(
-            "session['bkgd_fit'] is required for spectral fitting."
-        )
-
+        raise ValueError("session['bkgd_fit'] is required for spectral fitting.")
     detector_backgrounds = bkgd_result.detector_backgrounds
-
-    missing_backgrounds = [
-        detector
-        for detector in detectors
-        if detector.lower() not in detector_backgrounds
-    ]
-
+    missing_backgrounds = [d for d in detectors if d.lower() not in detector_backgrounds]
     if missing_backgrounds:
         raise RuntimeError(
             "Detector-specific background models are unavailable for: "
             + ", ".join(missing_backgrounds)
         )
-
-    bkgds = [
-        detector_backgrounds[detector.lower()]
-        for detector in detectors
-    ]
-
-    # Apply the configured NaI and BGO energy selections separately when
-    # constructing the detector source spectra used by the joint fit.
-    phas = files.to_pha(
-        time_ranges=src_range,
-        nai_kwargs={'energy_range': (cfg.nai_emin, cfg.nai_emax)},
-        bgo_kwargs={'energy_range': (cfg.bgo_emin, cfg.bgo_emax)},
-    )
+    bkgds = [detector_backgrounds[d.lower()] for d in detectors]
 
     fitter = fitter_class(
         phas,
         bkgds,
-        rsps.to_list(),
+        rsps,
         method=method_name,
     )
 
@@ -1247,6 +1285,15 @@ def _fit_time_integrated_single_model(
         options=fit_options,
     )
 
+    # Read the actual optimizer result, not the presence of finite parameters.
+    # GDT's success flag is a numerical convergence assessment, not a GOF test.
+    optimizer_success, optimizer_message = _get_optimizer_convergence(fitter)
+    convergence_text = (
+        "unknown" if optimizer_success is None
+        else "yes" if optimizer_success else "no"
+    )
+    print(f"Optimizer converged: {convergence_text}")
+    print(f"Optimizer message: {optimizer_message or '(none supplied)'}")
     print(f"Fit statistic: {fitter.statistic}")
     print(f"Degrees of freedom: {fitter.dof}")
 
@@ -1264,20 +1311,35 @@ def _fit_time_integrated_single_model(
         confidence_level=0.9,
     )
 
-    # Extend the fluence integration to the configured BGO upper energy bound
-    # when BGO data are included; otherwise use the NaI fitting range.
-    fluence_emax = (
-        cfg.bgo_emax
-        if cfg.use_bgo
-        else cfg.nai_emax
+    # Preserve the historical default for existing callers, while allowing
+    # validation to report fluence in a fixed, independent energy band.
+    default_fluence_emax = cfg.bgo_emax if cfg.use_bgo else cfg.nai_emax
+    energy_range = (
+        (cfg.nai_emin, default_fluence_emax)
+        if fluence_energy_range is None else fluence_energy_range
     )
+    energy_range = tuple(float(value) for value in energy_range)
+    if (len(energy_range) != 2 or
+            not np.all(np.isfinite(energy_range)) or
+            energy_range[0] <= 0 or energy_range[1] <= energy_range[0]):
+        raise ValueError("fluence_energy_range must be (positive_min, larger_max)")
 
     fluence = _print_fluence(
         fitter,
         src_range,
-        energy_range=(cfg.nai_emin, fluence_emax),
+        energy_range=energy_range,
         confidence_level=0.9,
     )
+
+    fit_energy_min = min(float(spec.energy_range[0]) for spec in selected_specs)
+    fit_energy_max = max(float(spec.energy_range[1]) for spec in selected_specs)
+    quality_flags = _spectral_fit_quality_flags(
+        parameters, fluence, fit_energy_max=fit_energy_max,
+        fit_energy_min=fit_energy_min, spectral_model=spectral_model,
+    )
+    if optimizer_success is False:
+        quality_flags.append("optimizer_not_converged")
+    _print_spectral_quality_warning(quality_flags, method_name)
 
     fit_result = SpectralFitResult(
         mode=analysis_mode,
@@ -1289,6 +1351,10 @@ def _fit_time_integrated_single_model(
         model=spectral_model,
         parameters=parameters,
         fluence=fluence,
+        method_name=method_name,
+        quality_flags=quality_flags,
+        optimizer_success=optimizer_success,
+        optimizer_message=optimizer_message,
     )
 
     if statistic_name in {
@@ -1336,6 +1402,9 @@ def _fit_time_integrated_single_model(
         fluence,
         fit_result.gof,
         plot_path,
+        quality_flags=quality_flags,
+        optimizer_success=optimizer_success,
+        optimizer_message=optimizer_message,
     )
 
     return fit_result
@@ -1345,7 +1414,7 @@ def _fit_best_model_for_src_range(
     session,
     src_range: Tuple[float, float],
     statistic: str,
-    method: str = "Nelder-Mead",
+    method: str = "TNC",
 ) -> SpectralFitResult:
 
     """Select the preferred spectral model for one source interval.
@@ -1446,7 +1515,8 @@ def _run_time_integrated(
     session,
     model: str = "comptonized",
     statistic: str = "pstat",
-    method: str = "Nelder-Mead",
+    method: str = "TNC",
+    fluence_energy_range=None,
 ) -> SpectralFitResult:
 
     """Run a time-integrated spectral analysis.
@@ -1481,6 +1551,7 @@ def _run_time_integrated(
             session,
             statistic=statistic,
             method=method,
+            fluence_energy_range=fluence_energy_range,
         )
 
     return _fit_time_integrated_single_model(
@@ -1488,13 +1559,15 @@ def _run_time_integrated(
         model=model,
         statistic=statistic,
         method=method,
+        fluence_energy_range=fluence_energy_range,
     )
 
 
 def _fit_time_integrated_best_model(
     session,
     statistic: str,
-    method: str = "Nelder-Mead",
+    method: str = "TNC",
+    fluence_energy_range=None,
 ) -> SpectralFitResult:
 
     """Select the preferred model for the integrated source interval.
@@ -1513,6 +1586,7 @@ def _fit_time_integrated_best_model(
         model="powerlaw",
         statistic=statistic,
         method=method,
+        fluence_energy_range=fluence_energy_range,
     )
 
     comptonized_result = _fit_time_integrated_single_model(
@@ -1520,6 +1594,7 @@ def _fit_time_integrated_best_model(
         model="comptonized",
         statistic=statistic,
         method=method,
+        fluence_energy_range=fluence_energy_range,
     )
 
     band_result = _fit_time_integrated_single_model(
@@ -1527,6 +1602,7 @@ def _fit_time_integrated_best_model(
         model="band",
         statistic=statistic,
         method=method,
+        fluence_energy_range=fluence_energy_range,
     )
 
     delta_pl_comp = powerlaw_result.fitter.statistic - comptonized_result.fitter.statistic
@@ -1590,7 +1666,7 @@ def _run_time_resolved(
     session,
     model: str = "comptonized",
     statistic: str = "pstat",
-    method: str = "Nelder-Mead",
+    method: str = "TNC",
     interval_mode: str = "bb_intervals",
     interval_input=None,
 ) -> SpectralFitResult:
@@ -1684,9 +1760,10 @@ def run(
     mode: str = "time_integrated",
     model: str = "comptonized",
     statistic: str = "pstat",
-    method: str = "Nelder-Mead",
+    method: str = "TNC",
     interval_mode: str = None,
     interval_input=None,
+    fluence_energy_range=None,
 ) -> SpectralFitResult:
 
     """Run time-integrated or time-resolved spectral fitting.
@@ -1702,6 +1779,9 @@ def run(
         interval_mode (str, optional): Time-resolved interval definition mode.
         interval_input (dict, optional): User-defined interval settings for
             time-resolved fitting.
+        fluence_energy_range (tuple, optional): Explicit fluence integration
+            band, independent of detector fit ranges, for time-integrated mode.
+            None preserves the existing fitting-range-derived behavior.
 
     Returns:
         SpectralFitResult: Completed spectral-analysis result.
@@ -1718,9 +1798,14 @@ def run(
             model=model,
             statistic=statistic,
             method=method,
+            fluence_energy_range=fluence_energy_range,
         )
 
     elif mode == "time_resolved":
+        if fluence_energy_range is not None:
+            raise ValueError(
+                "fluence_energy_range is currently supported for time_integrated mode only"
+            )
         return _run_time_resolved(
             session,
             model=model,

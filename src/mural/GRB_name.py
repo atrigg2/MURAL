@@ -152,8 +152,10 @@ def file_exists(burst_dir, det_name=None, file_type="tte"):
         for f in burst_dir.iterdir():
             name = f.name.lower()
             if (
-                (name.endswith(".rsp2") or name.endswith(".rsp"))
+                name.endswith((".rsp2", ".rsp"))
                 and f"_{det_name}_" in name
+                and "_ctime_" not in name
+                and ("_cspec_" in name or "_tte_" in name)
             ):
                 return True
         return False
@@ -205,7 +207,9 @@ def download_response_file(trig_finder, burst_dir, det_name):
         print(f"Could not download RSP for {det_name}: {exc}")
 
 
-def ensure_detector_files(trig_finder, burst_dir, selected_detectors, selection_label):
+def ensure_detector_files(
+    trig_finder, burst_dir, selected_detectors, selection_label, source_data_dir=None,
+):
 
     """Ensure that each selected detector has TTE and response files.
 
@@ -239,6 +243,11 @@ def ensure_detector_files(trig_finder, burst_dir, selected_detectors, selection_
 
     if not selected_detectors:
         raise RuntimeError(f"No detectors selected from {selection_label}.")
+
+    if source_data_dir is not None:
+        _link_existing_trigger_data(
+            source_data_dir, burst_dir, selected_detectors=selected_detectors
+        )
 
     missing_after_download = []
 
@@ -312,7 +321,88 @@ def ensure_detector_files(trig_finder, burst_dir, selected_detectors, selection_
         )
 
 
-def run(user_input=None, localization_override=None, use_bgo=True):
+def _link_existing_trigger_data(
+    source_dir,
+    burst_dir,
+    selected_detectors=None,
+):
+    """Link TRIGDAT and only the explicitly selected detector products."""
+
+    source_dir = Path(source_dir)
+    burst_dir = Path(burst_dir)
+
+    if not source_dir.is_dir():
+        raise FileNotFoundError(
+            f"Existing trigger-data directory not found: {source_dir}"
+        )
+
+    burst_dir.mkdir(parents=True, exist_ok=True)
+
+    selected = {
+        str(det).strip().lower()
+        for det in (selected_detectors or [])
+    }
+
+    linked_count = 0
+
+    for source_file in source_dir.iterdir():
+        if not source_file.is_file():
+            continue
+
+        name = source_file.name.lower()
+
+        is_trigdat = (
+            "trigdat" in name
+            and name.endswith(".fit")
+        )
+
+        is_selected_detector_file = (
+            bool(selected)
+            and (
+                "_tte_" in name
+                or name.endswith((".rsp", ".rsp2"))
+            )
+            and any(
+                f"_{det}_" in name
+                for det in selected
+            )
+        )
+
+        if is_selected_detector_file and name.endswith((".rsp", ".rsp2")):
+            is_selected_detector_file = (
+                "_ctime_" not in name and
+                ("_cspec_" in name or "_tte_" in name)
+            )
+
+        if not (is_trigdat or is_selected_detector_file):
+            continue
+
+        destination = burst_dir / source_file.name
+
+        if destination.exists() or destination.is_symlink():
+            continue
+
+        destination.symlink_to(source_file.resolve())
+        linked_count += 1
+
+    print(
+        f"Linked {linked_count} selected GBM file(s) from "
+        f"{source_dir} into {burst_dir}."
+    )
+
+
+def run(
+    user_input=None,
+    localization_override=None,
+    use_bgo=True,
+    output_name=None,
+    source_data_dir=None,
+    localization_channels="standard",
+    detector_override=None,
+    event_t0=0.0,
+    return_selection=False,
+    output_root=None,
+):
 
     """Prepare one GBM trigger for downstream analysis.
 
@@ -348,6 +438,11 @@ def run(user_input=None, localization_override=None, use_bgo=True):
 
     grb_full_name = f'GRB{user_input}'
     GBM_id = f'bn{user_input}'
+
+    if output_name is None:
+        output_name = grb_full_name
+    else:
+        output_name = str(output_name).strip()
 
     print(f'GRB full name: {grb_full_name}')
 
@@ -421,19 +516,74 @@ def run(user_input=None, localization_override=None, use_bgo=True):
         print(f'Error accessing HEASARC trigger data directory for {GBM_id}: {e}')
         return None
 
-    base_dir = Path("OUT_DIR")
-    base_dir.mkdir(exist_ok=True)
+    base_dir = (Path(output_root).expanduser().resolve()
+                if output_root is not None else Path("OUT_DIR"))
+    base_dir.mkdir(parents=True, exist_ok=True)
 
-    burst_dir = base_dir / grb_full_name / 'data'
+    burst_dir = base_dir / output_name / 'data'
     burst_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Using directory: {burst_dir.resolve()}")
+
+    if source_data_dir is not None:
+        _link_existing_trigger_data(
+            source_data_dir,
+            burst_dir,
+        )
 
     if not file_exists(burst_dir, file_type="trigdat"):
         print("Downloading TRIGDAT file...")
         trig_finder.get_trigdat(burst_dir)
     else:
         print("TRIGDAT file already exists. Skipping.")
+
+    # Explicit detector selection takes precedence over geometric selection.
+    if detector_override is not None:
+        valid_detectors = {
+            'n0', 'n1', 'n2', 'n3', 'n4', 'n5',
+            'n6', 'n7', 'n8', 'n9', 'na', 'nb', 'b0', 'b1',
+        }
+
+        if not isinstance(detector_override, (list, tuple)):
+            raise ValueError(
+                "detector_override must be a list of GBM detector names."
+            )
+
+        selected_detectors = [
+            str(det).strip().lower()
+            for det in detector_override
+        ]
+
+        if not selected_detectors or any(
+            det not in valid_detectors for det in selected_detectors
+        ):
+            raise ValueError(
+                f"Invalid GBM detector override: {detector_override}"
+            )
+
+        selected_detectors = list(dict.fromkeys(selected_detectors))
+        selected_detectors = _apply_bgo_preference(
+            selected_detectors,
+            use_bgo,
+        )
+        if not selected_detectors:
+            raise ValueError(
+                "Explicit detector override has no detectors allowed by the "
+                "configured BGO preference."
+            )
+
+        ensure_detector_files(
+            trig_finder,
+            burst_dir,
+            selected_detectors,
+            selection_label="explicit detector override",
+            source_data_dir=source_data_dir,
+        )
+
+        return (
+            (burst_dir, tuple(selected_detectors))
+            if return_selection else burst_dir
+        )
 
     # An explicit localization takes precedence over catalog values so batch
     # runs can use externally supplied coordinates for detector selection.
@@ -449,6 +599,7 @@ def run(user_input=None, localization_override=None, use_bgo=True):
                 "localization_source",
                 "input RA/Dec override",
             ),
+            event_t0=event_t0,
         )
 
         selected_detectors = loc_result['selected_detectors']['all_selected']
@@ -462,9 +613,13 @@ def run(user_input=None, localization_override=None, use_bgo=True):
             burst_dir,
             selected_detectors,
             selection_label="input RA/Dec override",
+            source_data_dir=source_data_dir,
         )
 
-        return burst_dir
+        return (
+            (burst_dir, tuple(selected_detectors))
+            if return_selection else burst_dir
+        )
 
     if not in_burst_catalog:
         print('\nThis trigger is not in the GBM Burst Catalog.')
@@ -481,6 +636,7 @@ def run(user_input=None, localization_override=None, use_bgo=True):
                     "Trigger Catalog: "
                     f"{trigger_catalog_localization['localization_source']}"
                 ),
+                event_t0=event_t0,
             )
 
             selected_detectors = loc_result['selected_detectors']['all_selected']
@@ -494,9 +650,13 @@ def run(user_input=None, localization_override=None, use_bgo=True):
                 burst_dir,
                 selected_detectors,
                 selection_label="Trigger Catalog localization",
+                source_data_dir=source_data_dir,
             )
 
-            return burst_dir
+            return (
+                (burst_dir, tuple(selected_detectors))
+                if return_selection else burst_dir
+            )
 
         # Use TRIGDAT localization only when no usable external or catalog
         # coordinates are available for detector selection.
@@ -510,7 +670,8 @@ def run(user_input=None, localization_override=None, use_bgo=True):
             background_intervals=None,
             timescale=0.064,
             poly_order=1,
-            channels_selection='standard',
+            channels_selection=localization_channels,
+            event_t0=event_t0,
         )
 
         print('\nPreliminary localization complete.')
@@ -526,9 +687,13 @@ def run(user_input=None, localization_override=None, use_bgo=True):
             burst_dir,
             selected_detectors,
             selection_label="TRIGDAT localization fallback",
+            source_data_dir=source_data_dir,
         )
 
-        return burst_dir
+        return (
+            (burst_dir, tuple(selected_detectors))
+            if return_selection else burst_dir
+        )
 
     nai_names = [
         'n0', 'n1', 'n2', 'n3', 'n4', 'n5',
@@ -564,15 +729,26 @@ def run(user_input=None, localization_override=None, use_bgo=True):
         burst_dir,
         selected_detectors,
         selection_label="Burst Catalog detector mask",
+        source_data_dir=source_data_dir,
     )
 
-    return burst_dir
+    return (
+        (burst_dir, tuple(selected_detectors))
+        if return_selection else burst_dir
+    )
 
 
 def run_for_trigger(
     trigger_name,
     localization_override=None,
     use_bgo=True,
+    output_name=None,
+    source_data_dir=None,
+    localization_channels="standard",
+    detector_override=None,
+    event_t0=0.0,
+    return_selection=False,
+    output_root=None,
 ):
 
     """Prepare one GBM trigger without interactive input.
@@ -606,4 +782,11 @@ def run_for_trigger(
         trigger_name,
         localization_override=localization_override,
         use_bgo=use_bgo,
+        output_name=output_name,
+        source_data_dir=source_data_dir,
+        localization_channels=localization_channels,
+        detector_override=detector_override,
+        event_t0=event_t0,
+        return_selection=return_selection,
+        output_root=output_root,
     )

@@ -35,6 +35,7 @@ from .config_loader import (
     load_burst_timing_config,
     save_burst_timing_config,
     burst_timing_config_path,
+    burst_output_dir_from_data_dir,
 )
 
 
@@ -282,31 +283,35 @@ def _compute_rates(par_in, trigdat):
     return _ensure_finite(mrates_arr, brates_arr)
 
 
-def _get_spacecraft_info(trigdat):
+def _get_spacecraft_info(trigdat, event_t0=0.0):
 
-    """Retrieve spacecraft position and attitude at trigger time.
+    """Retrieve spacecraft position and attitude at an event time.
 
     Args:
         trigdat: Opened GDT TRIGDAT data object.
+        event_t0 (float): Event time in seconds relative to the GBM trigger.
+            The default of 0.0 preserves normal triggered-event behavior.
 
     Returns:
         tuple: Spacecraft position in kilometers, quaternion components,
-            spacecraft frame, and trigger time.
+            spacecraft frame, and absolute event time.
+
     """
 
-    trigtime = Time(trigdat.trigtime, format='fermi')
-    trigframe = trigdat.poshist.at(trigtime)
+    event_met = float(trigdat.trigtime) + float(event_t0)
+    event_time = Time(event_met, format='fermi')
+    event_frame = trigdat.poshist.at(event_time)
 
     quat = np.array([
-        trigframe.quaternion.x,
-        trigframe.quaternion.y,
-        trigframe.quaternion.z,
-        trigframe.quaternion.w,
+        event_frame.quaternion.x,
+        event_frame.quaternion.y,
+        event_frame.quaternion.z,
+        event_frame.quaternion.w,
     ], dtype=np.float64)
 
-    scpos = trigframe.obsgeoloc.get_xyz().to_value(u.km)
+    scpos = event_frame.obsgeoloc.get_xyz().to_value(u.km)
 
-    return scpos, quat, trigframe, trigtime
+    return scpos, quat, event_frame, event_time
 
 
 def _propose_background_intervals_from_bb(
@@ -337,14 +342,40 @@ def _propose_background_intervals_from_bb(
     """
 
     source_start, source_stop = source_interval
+    source_start = float(source_start)
+    source_stop = float(source_stop)
 
     block_scores = np.asarray(block_scores, dtype=float)
 
-    non_source_scores = np.delete(block_scores, peak_block_idx)
+    guard_time = max(4.0 * timescale, 0.256)
+    guard_start = source_start - guard_time
+    guard_stop = source_stop + guard_time
+
+    # Exclude every Bayesian Block that overlaps the protected source region
+    # when estimating the quiet-background rate.  This prevents the burst or
+    # immediately adjacent emission from biasing the background threshold.
+    excluded_block_indices = [
+        idx
+        for idx in range(len(block_scores))
+        if (
+            float(bb_edges[idx + 1]) > guard_start
+            and float(bb_edges[idx]) < guard_stop
+        )
+    ]
+
+    if not excluded_block_indices:
+        excluded_block_indices = [int(peak_block_idx)]
+
+    background_mask = np.ones(len(block_scores), dtype=bool)
+    background_mask[excluded_block_indices] = False
+
+    non_source_scores = block_scores[background_mask]
     non_source_scores = non_source_scores[np.isfinite(non_source_scores)]
 
     if non_source_scores.size == 0:
-        raise RuntimeError('No non-source Bayesian Blocks available for background selection.')
+        raise RuntimeError(
+            'No non-source Bayesian Blocks available for background selection.'
+        )
 
     baseline = float(np.nanmedian(non_source_scores))
     mad = float(np.nanmedian(np.abs(non_source_scores - baseline)))
@@ -353,8 +384,6 @@ def _propose_background_intervals_from_bb(
         rate_limit = baseline + 3.0 * mad
     else:
         rate_limit = baseline * 1.25
-
-    guard_time = max(4.0 * timescale, 0.256)
 
     def choose_interval(candidate_indices, side):
         for idx in candidate_indices:
@@ -386,13 +415,16 @@ def _propose_background_intervals_from_bb(
 
         return None
 
+    first_excluded_idx = min(excluded_block_indices)
+    last_excluded_idx = max(excluded_block_indices)
+
     pre_interval = choose_interval(
-        range(peak_block_idx - 1, -1, -1),
+        range(first_excluded_idx - 1, -1, -1),
         side='before',
     )
 
     post_interval = choose_interval(
-        range(peak_block_idx + 1, len(block_scores)),
+        range(last_excluded_idx + 1, len(block_scores)),
         side='after',
     )
 
@@ -417,6 +449,7 @@ def _derive_source_intervals_from_trigdat_bb(
     timescale=0.064,
     channels_selection='standard',
     p0=0.05,
+    source_interval=None,
 ):
 
     """Derive preliminary source and background intervals from TRIGDAT data.
@@ -427,6 +460,10 @@ def _derive_source_intervals_from_trigdat_bb(
         channels_selection (str): Energy-channel preset, either ``"standard"``
             or ``"low"``.
         p0 (float): False-alarm probability used by Bayesian Blocks.
+        source_interval (tuple[float, float] | None): Optional fixed source
+            interval in seconds relative to trigger time. When provided,
+            Bayesian Blocks are used only to select suitable background around
+            this interval; the source interval itself is not changed.
 
     Returns:
         tuple[list[tuple[float, float]], list[tuple[float, float]]]:
@@ -533,11 +570,38 @@ def _derive_source_intervals_from_trigdat_bb(
 
         block_scores = np.asarray(block_scores, dtype=float)
 
-        # Use the highest-rate Bayesian Block as the preliminary source
-        # interval for localization, not as the final TTE duration interval.
-        peak_block_idx = int(np.nanargmax(block_scores))
-        source_start = float(bb_edges[peak_block_idx])
-        source_stop = float(bb_edges[peak_block_idx + 1])
+        if source_interval is None:
+            # Preserve the original behavior when no fixed localization
+            # interval was supplied.
+            peak_block_idx = int(np.nanargmax(block_scores))
+            source_start = float(bb_edges[peak_block_idx])
+            source_stop = float(bb_edges[peak_block_idx + 1])
+
+        else:
+            # The catalog defines the localization source interval.  Bayesian
+            # Blocks are used only to characterize the surrounding background.
+            source_start = float(source_interval[0])
+            source_stop = float(source_interval[1])
+
+            overlapping_blocks = [
+                idx
+                for idx in range(len(block_scores))
+                if (
+                    float(bb_edges[idx + 1]) > source_start
+                    and float(bb_edges[idx]) < source_stop
+                )
+            ]
+
+            if not overlapping_blocks:
+                raise RuntimeError(
+                    "The fixed localization source interval does not overlap "
+                    "any TRIGDAT Bayesian Block."
+                )
+
+            peak_block_idx = max(
+                overlapping_blocks,
+                key=lambda idx: block_scores[idx],
+            )
 
     else:
         peak_idx = int(np.nanargmax(summed_rates))
@@ -617,6 +681,7 @@ def _run_dol_localization(
     energies,
     trigdat,
     trigger_directory,
+    event_t0=0.0,
 ):
 
     """Run the legacy Direction of Location calculation.
@@ -632,6 +697,8 @@ def _run_dol_localization(
         energies: TRIGDAT energy boundaries in keV.
         trigdat: Opened GDT TRIGDAT data object.
         trigger_directory (str or pathlib.Path): Directory used for DoL output.
+        event_t0 (float): Event time in seconds relative to the GBM trigger.
+            The default of 0.0 preserves normal triggered-event behavior.
 
     Returns:
         dict: Raw localization output returned by the legacy DoL evaluator.
@@ -650,7 +717,8 @@ def _run_dol_localization(
 
     fra = np.float32(trigdat.fsw_locations[-1].location[0])
     fdec = np.float32(trigdat.fsw_locations[-1].location[1])
-    sc_time = np.int64(trigdat.trigtime)
+    event_met = float(trigdat.trigtime) + float(event_t0)
+    sc_time = np.int64(event_met)
     scat_opt = np.int32(1)
 
     dol = legacy_DoL(spec=spec, locrates=locrates, verbose=False)
@@ -680,6 +748,7 @@ def _save_localization_map(
     output,
     sc_pos,
     sc_quat,
+    event_t0=0.0,
 ):
 
     """Create and save a sky map from the DoL localization output.
@@ -692,6 +761,8 @@ def _save_localization_map(
         output (dict): Raw localization output from the legacy DoL evaluator.
         sc_pos: Spacecraft position in kilometers.
         sc_quat: Spacecraft attitude quaternion.
+        event_t0 (float): Event time in seconds relative to the GBM trigger.
+            The default of 0.0 preserves normal triggered-event behavior.
 
     Returns:
         pathlib.Path | None: Saved localization-map path, or ``None`` when no
@@ -717,17 +788,20 @@ def _save_localization_map(
     # Chi2Grid expects spacecraft position in meters, while
     # _get_spacecraft_info() returns kilometers.
     chi2grid.scpos = sc_pos * 1e3
-    chi2grid.trigtime = trigdat.trigtime
+
+    event_met = float(trigdat.trigtime) + float(event_t0)
+    chi2grid.trigtime = event_met
 
     grb_loc = GbmHealPix.from_chi2grid(chi2grid, nside=1024)
 
-    grb_loc._frame = trigdat.poshist.at(Time(trigdat.trigtime, format='fermi'))
+    event_time = Time(event_met, format='fermi')
+    grb_loc._frame = trigdat.poshist.at(event_time)
     grb_loc._quaternion = grb_loc._frame.quaternion
     grb_loc._scpos = grb_loc._frame.obsgeoloc
 
     grb_loc = GbmHealPix.from_data(
         grb_loc.prob,
-        trigtime=trigdat.trigtime,
+        trigtime=event_met,
         quaternion=grb_loc._quaternion,
         scpos=grb_loc._scpos,
     )
@@ -741,7 +815,51 @@ def _save_localization_map(
     skyplot = EquatorialPlot()
     skyplot.add_localization(grb_loc, gradient=True)
 
-    outdir = trigger_directory.parent / "localization_plots"
+    # Correct GDT's inverted Earth polygon when it closes around
+    # the wrong celestial pole. This changes plotting only.
+    earth_frame = grb_loc.frame
+
+    earth_dec = float(
+        np.asarray(earth_frame.geocenter.dec.deg).ravel()[0]
+    )
+    earth_radius = float(
+        np.asarray(
+            earth_frame.earth_angular_radius.to_value(u.deg)
+        ).ravel()[0]
+    )
+
+    if earth_dec - earth_radius <= -90.0:
+        expected_pole = -np.pi / 2
+    elif earth_dec + earth_radius >= 90.0:
+        expected_pole = np.pi / 2
+    else:
+        expected_pole = None
+
+    if expected_pole is not None and skyplot.earth is not None:
+        for patch in skyplot.earth.artists:
+            if not (
+                hasattr(patch, "get_xy")
+                and hasattr(patch, "set_xy")
+            ):
+                continue
+
+            vertices = patch.get_xy().copy()
+
+            wrong_pole = np.isclose(
+                vertices[:, 1],
+                -expected_pole,
+                atol=1e-6,
+            )
+
+            if np.count_nonzero(wrong_pole) == 2:
+                vertices[wrong_pole, 1] = expected_pole
+                patch.set_xy(vertices)
+
+                print(
+                    "Corrected GDT Earth polygon pole closure."
+                )
+
+    outdir = burst_output_dir_from_data_dir(trigger_directory) / "localization_plots"
     outdir.mkdir(parents=True, exist_ok=True)
 
     outfile = outdir / f"{burst_name}_localization_map.png"
@@ -784,6 +902,8 @@ def _select_detectors_from_localization(output, nai_max_angle=60.0):
     Args:
         output (dict): Raw DoL output containing detector-source angles.
         nai_max_angle (float): Maximum accepted NaI incidence angle in degrees.
+        event_t0 (float): Event time in seconds relative to the GBM trigger.
+            The default of 0.0 preserves normal triggered-event behavior.
 
     Returns:
         dict: Selected NaI detectors, their source angles, the chosen BGO
@@ -828,6 +948,7 @@ def select_detectors_from_radec(
     error_radius=None,
     localization_source="catalog",
     nai_max_angle=60.0,
+    event_t0=0.0,
 ):
 
     """Select GBM detectors from a known sky localization.
@@ -849,7 +970,10 @@ def select_detectors_from_radec(
     trigger_directory = Path(trigger_directory)
 
     trigdat = _load_trigdat(trigger_directory)
-    sc_pos, sc_quat, trigframe, trigtime = _get_spacecraft_info(trigdat)
+    sc_pos, sc_quat, trigframe, trigtime = _get_spacecraft_info(
+        trigdat,
+        event_t0=event_t0,
+    )
 
     source_coord = SkyCoord(
         ra=float(ra) * u.deg,
@@ -995,6 +1119,13 @@ def _load_saved_localization_settings(
     if not isinstance(localization_config, dict):
         return None
 
+    saved_channels = localization_config.get(
+        "channels_selection", channels_selection
+    )
+
+    if saved_channels != channels_selection:
+        return None
+
     saved_source_intervals = _yaml_intervals_to_tuples(
         localization_config.get("source_intervals")
     )
@@ -1084,6 +1215,7 @@ def run(
     timescale=1.024,
     poly_order=1,
     channels_selection='standard',
+    event_t0=0.0,
 ):
 
     """Run a non-interactive DoL localization from local TRIGDAT data.
@@ -1101,6 +1233,8 @@ def run(
         poly_order (int): Polynomial background order.
         channels_selection (str): Localization channel preset, either
             ``"standard"`` or ``"low"``.
+        event_t0 (float): Event time in seconds relative to the GBM trigger.
+            The default of 0.0 preserves normal triggered-event behavior.
 
     Returns:
         dict: Localization summary, selected detectors, map path, raw DoL
@@ -1131,7 +1265,7 @@ def run(
         poly_order = saved_localization["poly_order"]
         channels_selection = saved_localization["channels_selection"]
 
-        print(f"Loaded localization settings from timing YAML: {burst_timing_config_path(trigger_directory)}")    
+        print(f"Loaded localization settings from timing YAML: {burst_timing_config_path(trigger_directory)}")
 
     # Derive TRIGDAT intervals only when either source or background timing is
     # unavailable, then fill only the settings not supplied by the caller.
@@ -1141,6 +1275,12 @@ def run(
                 trigdat,
                 timescale=timescale,
                 channels_selection=channels_selection,
+                source_interval=(
+                    source_intervals[0]
+                    if source_intervals is not None
+                    and len(source_intervals) == 1
+                    else None
+                ),
             )
         )
 
@@ -1163,7 +1303,10 @@ def run(
     if np.any(~np.isfinite(brates)) or np.any(brates <= 0):
         print('Note: floored/cleaned some background rates to keep DoL stable.')
 
-    sc_pos, sc_quat, trigframe, trigtime = _get_spacecraft_info(trigdat)
+    sc_pos, sc_quat, trigframe, trigtime = _get_spacecraft_info(
+        trigdat,
+        event_t0=event_t0,
+    )
     crange, energies = _select_energy_range(channels_selection)
 
     output = _run_dol_localization(
@@ -1176,6 +1319,7 @@ def run(
         energies,
         trigdat,
         trigger_directory,
+        event_t0=event_t0,
     )
 
     localization_map = _save_localization_map(
@@ -1185,6 +1329,7 @@ def run(
         output,
         sc_pos,
         sc_quat,
+        event_t0=event_t0,
     )
 
     summary = _summarize_output(output)

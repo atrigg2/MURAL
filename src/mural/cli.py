@@ -7,6 +7,10 @@ CSV-defined batch runs.
 """
 
 from pathlib import Path
+from dataclasses import replace
+from contextlib import nullcontext
+import os
+import re
 
 import argparse
 import traceback
@@ -24,6 +28,12 @@ from . import (
     lightcurve_plot,
 )
 from .batch_manifest import load_burst_manifest
+from .missions.fermi_gbm.inventory import inventory_detectors
+from .missions.fermi_gbm.adapter import (
+    build_detector_specs, nearby_local_trigger_directories,
+)
+from .config_loader import analysis_output_directory
+from . import localize_trigger
 
 
 ANALYSES = [
@@ -53,6 +63,22 @@ def parse_args():
         default=None,
         help="CSV file containing a batch list of bursts to analyze.",
     )
+
+    parser.add_argument(
+        "--output-root", default=None,
+        help="Explicit directory for batch results, per-event configs, and plots.",
+    )
+    parser.add_argument(
+        "--archive-root", default="/GBMdata/triggers",
+        help="Read-only local GBM trigger archive used for parent associations.",
+    )
+    parser.add_argument(
+        "--detectors", default=None,
+        help="Single-event detector override, e.g. n4,n8 (optional).",
+    )
+    parser.add_argument("--ra", type=float, default=None)
+    parser.add_argument("--dec", type=float, default=None)
+    parser.add_argument("--event-t0", type=float, default=0.0)
 
     parser.add_argument(
         "--data-dir",
@@ -133,7 +159,7 @@ def choose_batch_analyses():
         else:
             print("Invalid option.")
 
-    return selected    
+    return selected
 
 def show_spectral_model_menu():
 
@@ -178,6 +204,37 @@ def show_spectral_stat_menu():
     print(' 2. pstat')
     print(' 3. pgstat')
     print(' 0. Back')
+
+
+def show_spectral_method_menu():
+
+    """Display the optimizers supported by the spectral fitting API."""
+
+    print('\nSpectral fit method options:')
+    print(' 1. TNC [default]')
+    print(' 2. Nelder-Mead')
+    print(' 3. SLSQP')
+    print(' 0. Back')
+
+
+def choose_spectral_method():
+
+    """Choose the optimizer, or return None when cancelled."""
+
+    while True:
+        show_spectral_method_menu()
+        choice = input('Choose a spectral fit method [1]: ').strip()
+
+        if choice == '0':
+            return None
+        elif choice in ('', '1'):
+            return 'TNC'
+        elif choice == '2':
+            return 'Nelder-Mead'
+        elif choice == '3':
+            return 'SLSQP'
+        else:
+            print('Invalid option.')
 
 
 def show_user_interval_input_menu():
@@ -380,6 +437,10 @@ def run_spectral_menu(session):
         if statistic is None:
             continue
 
+        method = choose_spectral_method()
+        if method is None:
+            continue
+
         if mode == 'time_integrated':
             print('\nRunning time-integrated spectral analysis...')
             session['spectral_result'] = spectral_fitting.run(
@@ -387,6 +448,7 @@ def run_spectral_menu(session):
                 mode='time_integrated',
                 model=model,
                 statistic=statistic,
+                method=method,
             )
         else:
             print('\nRunning time-resolved spectral analysis...')
@@ -397,8 +459,9 @@ def run_spectral_menu(session):
                 interval_input=interval_input,
                 model=model,
                 statistic=statistic,
+                method=method,
             )
-            
+
 
 def show_lightcurve_menu():
 
@@ -425,7 +488,7 @@ def run_lightcurve_menu(session):
 
         if choice == '0':
             return
-        
+
         elif choice == '1':
             print('\nPlotting light curve...')
             lightcurve_plot.run(session, mode='without_background')
@@ -522,7 +585,7 @@ def run_duration_menu(session):
 
         if choice == '0':
             return
-        
+
         elif choice == '1':
             print('\nCalculating T50...')
             session['duration_result'] = t90_analysis.run(session, mode='t50')
@@ -585,7 +648,7 @@ def choose_batch_duration_modes():
         else:
             print("Invalid option.")
 
-    return selected        
+    return selected
 
 
 def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
@@ -605,9 +668,48 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
     if spectral_result is None:
         return
 
-    batch_row[f"{prefix}_completed"] = True
+    # Keep completion separate from convergence and scientific quality.
+    # A GDT fitter can return parameters even if its optimizer did not converge.
+    fit_completed = getattr(spectral_result, "fitter", None) is not None
+    batch_row[f"{prefix}_fit_status"] = (
+        "completed" if fit_completed else "missing_measurement"
+    )
+    batch_row[f"{prefix}_completed"] = fit_completed
     batch_row[f"{prefix}_model"] = spectral_result.model_name
     batch_row[f"{prefix}_statistic"] = spectral_result.statistic_name
+    method = getattr(spectral_result, "method_name", None)
+    if method is not None:
+        batch_row[f"{prefix}_method"] = method
+    # Preserve optimizer diagnostics in both event-level and interval-level CSVs.
+    batch_row[f"{prefix}_optimizer_success"] = getattr(
+        spectral_result, "optimizer_success", None
+    )
+    batch_row[f"{prefix}_optimizer_message"] = getattr(
+        spectral_result, "optimizer_message", None
+    )
+    optimizer_success = getattr(spectral_result, "optimizer_success", None)
+    batch_row[f"{prefix}_optimizer_status"] = (
+        "unknown" if optimizer_success is None
+        else "converged" if bool(optimizer_success) else "nonconverged"
+    )
+    quality_flags = getattr(spectral_result, "quality_flags", None) or []
+    batch_row[f"{prefix}_quality_flagged"] = bool(quality_flags)
+    batch_row[f"{prefix}_quality_status"] = (
+        "flagged" if quality_flags else "no_flags_recorded"
+    )
+    batch_row[f"{prefix}_quality_flags"] = ";".join(quality_flags)
+    bound_flags = [flag for flag in quality_flags
+                   if flag.startswith(("parameter_at_lower_bound:",
+                                       "parameter_at_upper_bound:"))]
+    batch_row[f"{prefix}_parameter_bound_status"] = (
+        "at_bound" if bound_flags else "no_bound_flag_recorded"
+    )
+    batch_row[f"{prefix}_parameter_bound_flags"] = ";".join(bound_flags)
+    if quality_flags:
+        batch_row[f"{prefix}_quality_suggestion"] = (
+            "Fit may be unconstrained: try another spectral fit method "
+            "and compare statistic and parameter uncertainties."
+        )
 
     if spectral_result.fitter is not None:
         batch_row[f"{prefix}_fit_statistic"] = spectral_result.fitter.statistic
@@ -628,6 +730,9 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
     # Retain the spectral-shape parameters used by the validation tooling
     # without expanding every model parameter into the aggregate CSV.
     parameters = getattr(spectral_result, "parameters", None)
+    batch_row[f"{prefix}_parameters_status"] = (
+        "available" if parameters else "missing_measurement"
+    )
 
     if parameters is not None:
         for parameter in parameters:
@@ -639,6 +744,9 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
                 batch_row[f"{prefix}_epeak_value"] = parameter.get("value")
 
     fluence = getattr(spectral_result, "fluence", None)
+    batch_row[f"{prefix}_fluence_status"] = (
+        "available" if fluence is not None else "missing_measurement"
+    )
 
     if fluence is not None:
         energy_range = fluence.get("energy_range")
@@ -668,6 +776,131 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
         batch_row[f"{prefix}_energy_fluence_err_plus"] = fluence.get(
             "energy_fluence_err_plus"
         )
+
+
+def _spectral_interval_rows(batch_row, spectral_result):
+
+    """Build one catalog row per successfully fitted spectral interval.
+
+    Keep the aggregate batch table at one row per catalog event.  The separate
+    interval table preserves the detector list, fit statistic, source bounds,
+    GOF, fluence, and *every* parameter (including asymmetric errors) without
+    guessing the parameter names of different spectral models.
+    """
+
+    fitted_intervals = getattr(spectral_result, "resolved_results", None)
+
+    if fitted_intervals is None:
+        raise ValueError(
+            "Time-resolved spectral result is missing resolved_results."
+        )
+
+    interval_rows = []
+
+    for interval_index, fitted in enumerate(fitted_intervals, start=1):
+        if fitted is None:
+            raise ValueError(
+                f"Time-resolved interval {interval_index} has no fit result."
+            )
+
+        row = {
+            "catalog_event_id": batch_row["catalog_event_id"],
+            "parent_trigger_name": batch_row.get("parent_trigger_name"),
+            "event_met": batch_row.get("event_met"),
+            "event_t0": batch_row.get("event_t0"),
+            "interval_index": interval_index,
+            "detectors": ",".join(fitted.detectors),
+        }
+
+        _add_spectral_result_to_batch_row(row, "spectral", fitted)
+
+        # Numbered parameter columns retain duplicate names (e.g. two
+        # blackbodies) and model-specific parameters without collisions.
+        for parameter_index, parameter in enumerate(
+            getattr(fitted, "parameters", None) or [], start=1
+        ):
+            prefix = f"parameter_{parameter_index:02d}"
+            for key in (
+                "name", "value", "err_minus", "err_plus",
+                "unit", "description", "confidence_level",
+            ):
+                row[f"{prefix}_{key}"] = parameter.get(key)
+
+        interval_rows.append(row)
+
+    return interval_rows
+
+
+def _batch_parent_trigger_candidates(manifest, row_index):
+
+    """Return nearby triggered rows that could contain a catalog event.
+
+    Untriggered magnetar events may occur either before or after the GBM
+    trigger within the same TTE readout.  Therefore both the nearest previous
+    and nearest following triggered catalog rows are returned as candidates.
+
+    Args:
+        manifest (pandas.DataFrame): Loaded catalog manifest.
+        row_index: Index of the catalog event row.
+
+    Returns:
+        list[str]: Candidate nine-digit trigger names in nearest-neighbor order.
+
+    """
+
+    row = manifest.loc[row_index]
+
+    if (
+        "trigger_name" in row.index
+        and not pd.isna(row["trigger_name"])
+    ):
+        trigger_name = str(row["trigger_name"]).strip()
+
+        if trigger_name:
+            return [trigger_name]
+
+    if "trigger_name" not in manifest.columns:
+        return []
+
+    position = manifest.index.get_loc(row_index)
+    candidates = []
+
+    previous_rows = manifest.iloc[:position]
+
+    previous_triggers = (
+        previous_rows["trigger_name"]
+        .dropna()
+        .astype("string")
+        .str.strip()
+    )
+
+    previous_triggers = previous_triggers[
+        previous_triggers != ""
+    ]
+
+    if not previous_triggers.empty:
+        candidates.append(str(previous_triggers.iloc[-1]))
+
+    following_rows = manifest.iloc[position + 1:]
+
+    following_triggers = (
+        following_rows["trigger_name"]
+        .dropna()
+        .astype("string")
+        .str.strip()
+    )
+
+    following_triggers = following_triggers[
+        following_triggers != ""
+    ]
+
+    if not following_triggers.empty:
+        following_trigger = str(following_triggers.iloc[0])
+
+        if following_trigger not in candidates:
+            candidates.append(following_trigger)
+
+    return candidates
 
 
 def _batch_burst_dir_from_trigger(trigger_name):
@@ -758,7 +991,7 @@ def _save_batch_preprocess_defaults(burst_dir, cfg):
     )
 
 
-def _write_batch_missing_files_log(error):
+def _write_batch_missing_files_log(error, output_dir=None):
 
     """Append missing detector-file details to the batch error log.
 
@@ -767,7 +1000,7 @@ def _write_batch_missing_files_log(error):
             data directory, detector-selection source, and missing-file list.
     """
 
-    output_dir = Path("OUT_DIR") / "batch_results"
+    output_dir = Path(output_dir) if output_dir is not None else Path.home() / "MURAL_batch_results"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     output_file = output_dir / "batch_missing_files.txt"
@@ -788,7 +1021,7 @@ def _write_batch_missing_files_log(error):
     print(f"Wrote missing-file log entry: {output_file}")
 
 
-def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
+def _write_batch_analysis_error_log(trigger_name, analysis_name, exc, output_dir=None):
 
     """Append an analysis failure and traceback to the batch error log.
 
@@ -799,7 +1032,7 @@ def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
         exc (Exception): Exception raised by the analysis.
     """
 
-    output_dir = Path("OUT_DIR") / "batch_results"
+    output_dir = Path(output_dir) if output_dir is not None else Path.home() / "MURAL_batch_results"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     output_file = output_dir / "batch_analysis_errors.txt"
@@ -815,7 +1048,7 @@ def _write_batch_analysis_error_log(trigger_name, analysis_name, exc):
 
     print(f"Wrote batch analysis error log entry: {output_file}")
 
-    
+
 def _localization_override_from_batch_row(row):
 
     """Build a detector-selection localization from a manifest row.
@@ -850,263 +1083,539 @@ def _localization_override_from_batch_row(row):
         "dec": dec,
         "error_radius": None,
         "localization_source": "batch CSV RA/Dec",
-    }    
+    }
 
 
-def run_batch_pipeline(
-    manifest,
-    selected_analyses,
-    batch_options,
-    batch_preprocess_config=None,
-):
+def _batch_output_paths(output_root=None):
+    """Resolve explicit batch products; never use an implicit temp directory."""
+    override = (os.environ.get("MURAL_BATCH_RESULTS_FILE")
+                or os.environ.get("MGF_BATCH_RESULTS_FILE"))
+    chosen_root = (output_root or os.environ.get("MURAL_BATCH_OUTPUT_ROOT")
+                   or (Path(override).expanduser().parent if override else None)
+                   or (Path.home() / "MURAL_batch_results"))
+    root = Path(chosen_root).expanduser().resolve()
+    result = (Path(override).expanduser().resolve() if override
+              else root / "batch_results.csv")
+    if root != result.parent:
+        raise ValueError("Batch CSV must be in the chosen output root")
+    root.mkdir(parents=True, exist_ok=True)
+    return root, result
 
-    """Run the configured analysis workflow for each burst in a manifest.
 
-    Args:
-        manifest (pandas.DataFrame): Batch manifest containing at least a
-            ``trigger_name`` column and optional localization coordinates.
-        selected_analyses (list[str]): Analysis identifiers to run for each
-            successfully prepared burst.
-        batch_options (dict): Per-analysis options such as duration modes,
-            spectral settings, and light-curve modes.
-        batch_preprocess_config: Shared preprocessing configuration applied
-            to each burst, or ``None`` to use the existing burst defaults.
+def _write_batch_tables(rows, intervals, output_file):
+    """Checkpoint after every event; partial files are in the chosen root."""
+    path = Path(output_file)
+    partial = path.with_suffix(path.suffix + ".partial")
+    pd.DataFrame(rows).to_csv(partial, index=False)
+    partial.replace(path)
+    if intervals:
+        interval_path = path.with_name(
+            f"{path.stem}_time_resolved_intervals.csv"
+        )
+        partial = interval_path.with_suffix(interval_path.suffix + ".partial")
+        pd.DataFrame(intervals).to_csv(partial, index=False)
+        partial.replace(interval_path)
+
+
+def _catalog_text(row, name):
+    value = row.get(name)
+    if value is None or pd.isna(value):
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _catalog_trigger_name(value):
+    if value is None:
+        return None
+    name = str(value).strip().removeprefix("GRB").removeprefix("bn")
+    if not re.fullmatch(r"[0-9]{9}", name):
+        raise ValueError(f"Invalid parent trigger identifier: {value!r}")
+    return name
+
+
+def _catalog_detectors_override(row):
+    value = _catalog_text(row, "det") or _catalog_text(row, "DET")
+    if not value:
+        return None
+    names = []
+    for code in re.split(r"[+,\s]+", value.lower()):
+        if not code:
+            continue
+        name = code if code.startswith(("n", "b")) else f"n{code}"
+        if name not in {
+            "n0", "n1", "n2", "n3", "n4", "n5", "n6",
+            "n7", "n8", "n9", "na", "nb", "b0", "b1",
+        }:
+            raise ValueError(f"Invalid GBM detector override: {code!r}")
+        if name in names:
+            raise ValueError(f"Duplicate detector override: {name}")
+        names.append(name)
+    return names or None
+
+
+def _catalog_local_detector_selection(burst_dir, *, event_t0,
+                                      localization_override, detector_override,
+                                      use_bgo):
+    """Use the same event-time geometry and explicit overrides as acquisition."""
+    if detector_override is not None:
+        chosen = list(detector_override)
+        selection_source = "catalog DET override"
+    elif localization_override is not None:
+        geometry = localize_trigger.select_detectors_from_radec(
+            trigger_directory=burst_dir,
+            ra=localization_override["ra"],
+            dec=localization_override["dec"],
+            error_radius=localization_override.get("error_radius"),
+            localization_source=localization_override.get("localization_source", "catalog"),
+            event_t0=event_t0,
+        )
+        chosen = list(geometry["selected_detectors"]["all_selected"])
+        selection_source = "catalog RA/Dec spacecraft geometry"
+    else:
+        # No pointing information: make inventory fallback explicit in results.
+        inventory = inventory_detectors(burst_dir)
+        chosen = [name for name in (
+            "n0", "n1", "n2", "n3", "n4", "n5", "n6",
+            "n7", "n8", "n9", "na", "nb", "b0", "b1",
+        ) if name in inventory]
+        selection_source = "no localization: explicit local-inventory fallback"
+    selected = GRB_name._apply_bgo_preference(chosen, use_bgo)
+    if not selected:
+        raise RuntimeError("Detector selection returned no usable detectors")
+    return list(selected), selection_source
+
+
+def _candidate_parent_dirs(manifest, row_index, row, archive_root):
+    """Explicit parent, local data, then adjacent triggered rows."""
+    pairs, seen = [], set()
+
+    def offer(name, directory=None):
+        name = _catalog_trigger_name(name)
+        if name is None or name in seen:
+            return
+        seen.add(name)
+        path = (Path(directory).expanduser().resolve() if directory
+                else archive_root / f"bn{name}")
+        pairs.append((name, path))
+
+    explicit = _catalog_text(row, "parent_trigger_name")
+    own_trigger = _catalog_text(row, "trigger_name")
+    own_data = _catalog_text(row, "data_dir")
+    parent_data = _catalog_text(row, "parent_data_dir")
+    if explicit:
+        offer(explicit, parent_data or own_data)
+    if own_trigger:
+        offer(own_trigger, own_data or parent_data)
+    if not own_trigger and own_data and not explicit:
+        # A direct local readout is a valid association even in a one-row subset.
+        match = re.search(r"bn([0-9]{9})", own_data)
+        if match:
+            offer(match.group(1), own_data)
+        else:
+            for product in Path(own_data).glob("*_tte_*_bn?????????_*"):
+                match = re.search(r"bn([0-9]{9})", product.name)
+                if match:
+                    offer(match.group(1), own_data)
+                    break
+    for candidate in _batch_parent_trigger_candidates(manifest, row_index):
+        offer(candidate)
+    return pairs, seen
+
+
+def _resolve_catalog_parent(manifest, row_index, row, archive_root):
+    """Choose closest *verified* TTE-covered parent, never nearest name only."""
+    event_met = row.get("event_met")
+    event_met = None if event_met is None or pd.isna(event_met) else float(event_met)
+    pairs, seen = _candidate_parent_dirs(manifest, row_index, row, archive_root)
+    is_triggered = bool(_catalog_text(row, "trigger_name"))
+
+    def covers(items):
+        matches = []
+        for name, directory in items:
+            if not directory.is_dir():
+                continue
+            if event_met is None:
+                if is_triggered and name == _catalog_trigger_name(row["trigger_name"]):
+                    matches.append((name, directory, 0.0))
+                continue
+            try:
+                offset = data_redux.event_time_from_met(directory, event_met)
+            except (ValueError, OSError, RuntimeError):
+                continue
+            matches.append((name, directory, float(offset)))
+        return matches
+
+    matches = covers(pairs)
+    if is_triggered:
+        expected = _catalog_trigger_name(row["trigger_name"])
+        matches = [item for item in matches if item[0] == expected]
+    if not matches and not is_triggered:
+        # Subset manifests may lack the triggered catalog row.  Search the
+        # configured local archive only when the narrow candidates fail.
+        discovery = []
+        for directory in nearby_local_trigger_directories(archive_root, event_met):
+            name = directory.name.removeprefix("bn")
+            if name not in seen and re.fullmatch(r"[0-9]{9}", name):
+                discovery.append((name, directory))
+        matches = covers(discovery)
+    if not matches:
+        # A known triggered event can acquire its missing GBM readout through
+        # the existing GRB_name download path. EventMET offset and geometry
+        # must be verified again *after* its actual TTE files exist.
+        if (is_triggered and _catalog_text(row, "data_dir") is None):
+            name = _catalog_trigger_name(row["trigger_name"])
+            directory = archive_root / f"bn{name}"
+            if not directory.is_dir():
+                return name, directory, None
+        raise FileNotFoundError(
+            "No local GBM parent with verified TTE coverage for "
+            f"EventMET={event_met}; candidates={[name for name, _ in pairs]}"
+        )
+    matches.sort(key=lambda item: abs(item[2]))
+    return matches[0]
+
+
+def run_batch_pipeline(manifest, selected_analyses, batch_options,
+                       batch_preprocess_config=None, *, output_root=None,
+                       archive_root="/GBMdata/triggers"):
+    """Run catalog events with one durable status row per input event.
+
+    Each event has an isolated output directory. Raw TTE/response files are
+    read-only inputs, even when ``data_dir`` is supplied by the manifest.
     """
-
+    archive_root = Path(archive_root).expanduser().resolve()
+    output_root, output_file = _batch_output_paths(output_root)
+    if output_root == archive_root or archive_root in output_root.parents:
+        raise ValueError("Catalog output cannot be written to the raw GBM archive")
     print("\nPreparing batch pipeline...")
     print(f"Number of bursts: {len(manifest)}")
-
-    batch_rows = []    
+    print(f"Output root: {output_root}")
+    batch_rows, spectral_interval_rows = [], []
 
     for row_index, row in manifest.iterrows():
-        trigger_name = row["trigger_name"]
-
-        batch_row = {
+        event_id = f"catalog_{int(row_index):04d}"
+        trigger_name = _catalog_text(row, "trigger_name")
+        event_met = row.get("event_met")
+        event_met = None if event_met is None or pd.isna(event_met) else float(event_met)
+        event_utc = _catalog_text(row, "event_utc")
+        record = {
+            "catalog_event_id": event_id, "row_index": row_index,
+            "event_met": event_met, "event_utc": event_utc,
             "trigger_name": trigger_name,
+            "status": "skipped", "failure_stage": None, "error": None,
         }
-
-        if "ra" in manifest.columns:
-            batch_row["input_ra"] = row["ra"]
-
-        if "dec" in manifest.columns:
-            batch_row["input_dec"] = row["dec"]
-
-        # Prefer manifest coordinates when provided so detector selection uses
-        # the batch-supplied localization instead of relying on catalog lookup.
-        localization_override = _localization_override_from_batch_row(row)
-
-        if localization_override is not None:
-            batch_row["localization_source"] = localization_override["localization_source"]
-            batch_row["localization_ra"] = localization_override["ra"]
-            batch_row["localization_dec"] = localization_override["dec"]
-
-        print("\nBatch burst:")
-        print(f" row_index: {row_index}")
-        print(f" trigger_name: {trigger_name}")
-
-        if "ra" in manifest.columns and "dec" in manifest.columns:
-            print(f" input_ra: {row['ra']}")
-            print(f" input_dec: {row['dec']}")
-
-        if localization_override is not None:
-            print(" using batch CSV RA/Dec for detector selection:")
-            print(f"  ra: {localization_override['ra']}")
-            print(f"  dec: {localization_override['dec']}")
-
-        print(" requested analyses:")
-        for analysis in selected_analyses:
-            print(f"  - {analysis}")
-
-        print(" requested options:")
-        for key, value in batch_options.items():
-            print(f"  - {key}: {value}")
-
-        if "data_dir" in row.index and not pd.isna(row["data_dir"]):
-            burst_dir = _batch_burst_dir_from_row(row)
-
-            if not burst_dir.is_dir():
-                print(f" Local data directory not found; skipping: {burst_dir}")
-                continue
-
-            print(f" Using existing local data: {burst_dir}")
-
-        else:
-            try:
-                burst_dir = GRB_name.run_for_trigger(
-                    trigger_name,
-                    localization_override=localization_override,
-                    use_bgo=(
-                        batch_preprocess_config.use_bgo
-                        if batch_preprocess_config is not None
-                        else True
-                    ),
-                )
-            except GRB_name.MissingDetectorFilesError as exc:
-                _write_batch_missing_files_log(exc)
-                print(" Missing detector files; skipping this burst.")
-                continue
-
-        if batch_preprocess_config is not None:
-            _save_batch_preprocess_defaults(
-                burst_dir,
-                batch_preprocess_config,
-            )
-
-        print(f" prepared_burst_dir: {burst_dir}")
-
-        if not burst_dir:
-            print(" Could not prepare burst data; skipping this burst.")
-            continue
-
-        prep = data_redux.run(burst_dir)
-        if not prep:
-            print(" Data reduction failed; skipping this burst.")
-            continue
-
-        # Keep prerequisite and optional analysis products in one shared state
-        # so downstream modules receive the results produced by earlier stages.
-        session = {
-            "prep": prep,
-            "bb_result": None,
-            "bkgd_fit": None,
-            "duration_result": None,
-            "mgf_temp_result": None,
-            "spectral_result": None,
-        }
-
-        # Establish the burst interval and background model before running any
-        # optional analysis because duration, spectra, and plots depend on both.
-        print("\nRunning Bayesian Blocks (batch pipeline step)...")
-        session["bb_result"] = BB_analysis.run(session)
-        if session["bb_result"] is None:
-            print(" Bayesian Blocks failed; skipping this burst.")
-            continue
-
-        print("\nRunning background fitting (batch pipeline step)...")
-        session["bkgd_fit"] = bkgd_fit.run(session)
-        if session["bkgd_fit"] is None:
-            print(" Background fitting failed; skipping this burst.")
-            continue
-
-        print(" Batch setup complete for this burst.")    
-
+        # Explicitly distinguish measurements that were never obtained from
+        # completed but questionable fits. Do not infer optimizer convergence.
         if "duration" in selected_analyses:
-            for duration_mode in batch_options.get("duration_modes", []):
-                print(f"\nRunning batch duration calculation: {duration_mode}")
-                session["duration_result"] = t90_analysis.run(
-                    session,
-                    mode=duration_mode,
-                )
-
-                duration_result = session["duration_result"]
-
-                if duration_result is not None:
-                    prefix = duration_result.mode
-                    batch_row[f"{prefix}_duration"] = duration_result.duration
-                    batch_row[f"{prefix}_duration_err"] = duration_result.duration_err
-                    batch_row[f"{prefix}_t_lo"] = duration_result.t_lo
-                    batch_row[f"{prefix}_t_hi"] = duration_result.t_hi
-
-       
-        if "mgf_temp" in selected_analyses:
-            print("\nRunning batch MGF temporal test...")
-            session["mgf_temp_result"] = MGF_temp_test.run(session)
-
-            mgf_result = session["mgf_temp_result"]
-
-            if mgf_result is not None:
-                for key, value in vars(mgf_result).items():
-                    if isinstance(value, (str, int, float, bool)):
-                        batch_row[f"mgf_{key}"] = value
-
-
+            for mode in batch_options.get("duration_modes", []):
+                record[f"{mode}_measurement_status"] = "not_available"
+                record[f"{mode}_uncertainty_status"] = "not_available"
         if "spectral_time_integrated" in selected_analyses:
-            spectral_options = batch_options["spectral_time_integrated"]
-
-            print("\nRunning batch time-integrated spectral fitting...")
-            session["spectral_result"] = spectral_fitting.run(
-                session,
-                mode="time_integrated",
-                model=spectral_options["model"],
-                statistic=spectral_options["statistic"],
-            )
-
-            spectral_result = session["spectral_result"]
-
-            if spectral_result is not None:
-                _add_spectral_result_to_batch_row(
-                    batch_row,
-                    "time_integrated",
-                    spectral_result,
-                )
-
+            record["time_integrated_fit_status"] = "not_run"
+            record["time_integrated_optimizer_status"] = "not_available"
+            record["time_integrated_parameter_bound_status"] = "not_evaluated"
+            record["time_integrated_quality_status"] = "not_evaluated"
+            record["time_integrated_parameters_status"] = "not_available"
+            record["time_integrated_fluence_status"] = "not_available"
         if "spectral_time_resolved" in selected_analyses:
-            spectral_options = batch_options["spectral_time_resolved"]
-
-            print("\nRunning batch time-resolved spectral fitting...")
-            session["spectral_result"] = spectral_fitting.run(
-                session,
-                mode="time_resolved",
-                interval_mode=spectral_options["interval_mode"],
-                interval_input=spectral_options["interval_input"],
-                model=spectral_options["model"],
-                statistic=spectral_options["statistic"],
+            record["time_resolved_fit_status"] = "not_run"
+            record["time_resolved_optimizer_status"] = "not_available"
+            record["time_resolved_parameter_bound_status"] = "not_evaluated"
+            record["time_resolved_quality_status"] = "not_evaluated"
+        for source, target in (("saturated", "input_saturated"),
+                               ("most_probable_source", "input_source"),
+                               ("ra", "input_ra"), ("dec", "input_dec")):
+            if source in row.index:
+                record[target] = row[source]
+        stage = "parent_association"
+        try:
+            parent_trigger, parent_dir, event_t0 = _resolve_catalog_parent(
+                manifest, row_index, row, archive_root
             )
+            record["parent_trigger_name"] = parent_trigger
+            record["event_t0"] = event_t0
+            localization = _localization_override_from_batch_row(row)
+            if localization:
+                record["localization_source"] = localization["localization_source"]
+                record["localization_ra"] = localization["ra"]
+                record["localization_dec"] = localization["dec"]
+            selected_override = _catalog_detectors_override(row)
+            use_bgo = (batch_preprocess_config.use_bgo
+                       if batch_preprocess_config is not None else True)
+            stage = "file_preparation"
+            supplied_dir = _catalog_text(row, "data_dir")
+            if supplied_dir:
+                burst_dir = Path(supplied_dir).expanduser().resolve()
+                if not burst_dir.is_dir():
+                    raise FileNotFoundError(f"Local data directory missing: {burst_dir}")
+                selected_names, selection_source = _catalog_local_detector_selection(
+                    burst_dir, event_t0=event_t0,
+                    localization_override=localization,
+                    detector_override=selected_override,
+                    use_bgo=use_bgo,
+                )
+                print(f"Using existing local data: {burst_dir}")
+            else:
+                prepared = GRB_name.run_for_trigger(
+                    parent_trigger,
+                    detector_override=selected_override,
+                    localization_override=localization,
+                    use_bgo=use_bgo,
+                    output_name=event_id,
+                    output_root=output_root / "events",
+                    source_data_dir=parent_dir if parent_dir.is_dir() else None,
+                    localization_channels=batch_options.get(
+                        "localization_channels", "standard"
+                    ),
+                    event_t0=event_t0 if event_t0 is not None else 0.0,
+                    return_selection=True,
+                )
+                if prepared is None:
+                    raise RuntimeError("GBM file preparation returned no result")
+                burst_dir, selected_names = prepared
+                burst_dir = Path(burst_dir).expanduser().resolve()
+                selection_source = ("catalog DET override" if selected_override
+                                    else "catalog RA/Dec or GBM localization")
+                if event_t0 is None:
+                    # Triggered event whose readout was unavailable until
+                    # acquisition. Never assume its catalog EventMET is T0=0.
+                    event_t0 = (data_redux.event_time_from_met(burst_dir, event_met)
+                                if event_met is not None else 0.0)
+                    if localization is not None and selected_override is None:
+                        final_names, final_source = _catalog_local_detector_selection(
+                            burst_dir, event_t0=event_t0,
+                            localization_override=localization,
+                            detector_override=None, use_bgo=use_bgo,
+                        )
+                        if list(selected_names) != list(final_names):
+                            # The event-time spacecraft attitude changed the
+                            # selection; ensure newly chosen responses/TTE.
+                            prepared = GRB_name.run_for_trigger(
+                                parent_trigger, detector_override=None,
+                                localization_override=localization,
+                                use_bgo=use_bgo, output_name=event_id,
+                                output_root=output_root / "events",
+                                source_data_dir=None,
+                                localization_channels=batch_options.get(
+                                    "localization_channels", "standard"
+                                ), event_t0=event_t0, return_selection=True,
+                            )
+                            if prepared is None:
+                                raise RuntimeError("Event-time detector preparation failed")
+                            burst_dir, selected_names = prepared
+                            burst_dir = Path(burst_dir).expanduser().resolve()
+                        selection_source = final_source
+            record["event_t0"] = event_t0
+            record["detector_selection_source"] = selection_source
+            record["selected_detectors"] = ",".join(selected_names)
+            stage = "preprocess"
+            config_root = output_root / "events" / event_id
+            with analysis_output_directory(burst_dir, config_root):
+                if batch_preprocess_config is not None:
+                    cfg = replace(batch_preprocess_config, burst_dir=burst_dir)
+                    _save_batch_preprocess_defaults(burst_dir, cfg)
+                else:
+                    # For existing event configs this may be interactive; the
+                    # batch CLI normally supplies a shared preprocess config.
+                    cfg = data_redux.load_preprocess_config(burst_dir)
+                if cfg is None:
+                    raise RuntimeError("No preprocessing configuration")
+                specs = build_detector_specs(
+                    inventory_detectors(burst_dir), selected_names,
+                    nai_energy_range=(cfg.nai_emin, cfg.nai_emax),
+                    bgo_energy_range=(cfg.bgo_emin, cfg.bgo_emax),
+                )
+                if not cfg.use_bgo:
+                    specs = [spec for spec in specs if spec.background_group != "bgo"]
+                if not specs:
+                    raise RuntimeError("No detectors remain after BGO policy")
+                prep = data_redux.run(
+                    burst_dir, event_t0=event_t0, detector_specs=specs
+                )
+                if prep is None:
+                    raise RuntimeError("Preprocessing returned no result")
+                record["preprocess_detectors"] = ",".join(
+                    det.spec.name for det in prep.prepared_detectors
+                )
+                record["preprocess_detector_count"] = len(prep.prepared_detectors)
+                session = {"prep": prep, "bb_result": None, "bkgd_fit": None,
+                           "duration_result": None, "mgf_temp_result": None,
+                           "spectral_result": None}
+                stage = "bayesian_blocks"
+                session["bb_result"] = BB_analysis.run(session)
+                if session["bb_result"] is None:
+                    raise RuntimeError("Bayesian Blocks returned no result")
+                if len(session["bb_result"].edges) < 4:
+                    record["t90_status"] = "no_burst_interval"
+                    raise RuntimeError("No resolved Bayesian Blocks burst interval")
+                stage = "background"
+                session["bkgd_fit"] = bkgd_fit.run(session)
+                if session["bkgd_fit"] is None:
+                    raise RuntimeError("Background fit returned no result")
+                record["background_groups"] = ",".join(session["bkgd_fit"].groups)
 
-            spectral_result = session["spectral_result"]
-
-            if spectral_result is not None:
-                batch_row["time_resolved_model"] = spectral_options["model"]
-                batch_row["time_resolved_statistic"] = spectral_options["statistic"]
-                batch_row["time_resolved_interval_mode"] = spectral_options["interval_mode"]
-                batch_row["time_resolved_completed"] = True                
-
-        if "lightcurve" in selected_analyses:
-            for lightcurve_mode in batch_options.get("lightcurve_modes", []):
-                print(f"\nRunning batch light curve plot: {lightcurve_mode}")
-
-                # Plot generation is non-critical to the scientific results, so
-                # record failures without discarding the burst's completed analyses.
-                try:
-                    lightcurve_plot.run(
-                        session,
-                        mode=lightcurve_mode,
+                if "duration" in selected_analyses:
+                    for mode in batch_options.get("duration_modes", []):
+                        stage = f"duration_{mode}"
+                        try:
+                            result = t90_analysis.run(session, mode=mode)
+                        except (RuntimeError, ValueError) as exc:
+                            if (mode == "t90" and
+                                str(exc) in (
+                                    "Background-subtracted burst interval has no positive net counts.",
+                                    "Invalid background rates, exposures, or time coordinates.",
+                                )):
+                                record["t90_completed"] = False
+                                record["t90_measurement_status"] = "missing_measurement"
+                                record["t90_uncertainty_status"] = "not_available"
+                                record["t90_failure_type"] = (
+                                    "no_positive_net_counts" if isinstance(exc, RuntimeError)
+                                    else "invalid_background_inputs"
+                                )
+                                record["t90_error"] = str(exc)
+                                record["status"] = "partial"
+                                continue
+                            raise
+                        if result is None:
+                            raise RuntimeError(f"Duration {mode} returned no result")
+                        session["duration_result"] = result
+                        if result is not None:
+                            prefix = result.mode
+                            timing_quality = getattr(result, "quality", {}) or {}
+                            record.update({
+                                f"{prefix}_completed": True,
+                                f"{prefix}_measurement_status": "available",
+                                f"{prefix}_duration": result.duration,
+                                f"{prefix}_duration_err": result.duration_err,
+                                f"{prefix}_t_lo": result.t_lo,
+                                f"{prefix}_t_hi": result.t_hi,
+                                f"{prefix}_quality_class": timing_quality.get("quality_class"),
+                                f"{prefix}_uncertainty_status": timing_quality.get(
+                                    "duration_uncertainty_status", "not_estimated"
+                                ),
+                                f"{prefix}_uncertainty_method": timing_quality.get(
+                                    "duration_uncertainty_method", "not_estimated"
+                                ),
+                            })
+                if "mgf_temp" in selected_analyses:
+                    stage = "mgf_temp"
+                    result = MGF_temp_test.run(session)
+                    if result is None:
+                        raise RuntimeError("MGF temporal test returned no result")
+                    session["mgf_temp_result"] = result
+                    if result is not None:
+                        for key, value in vars(result).items():
+                            if isinstance(value, (str, int, float, bool)):
+                                record[f"mgf_{key}"] = value
+                if "spectral_time_integrated" in selected_analyses:
+                    stage = "spectral_time_integrated"
+                    options = batch_options["spectral_time_integrated"]
+                    fit = spectral_fitting.run(
+                        session, mode="time_integrated",
+                        model=options["model"], statistic=options["statistic"],
+                        method=options.get("method", "TNC"),
                     )
-                except Exception as exc:
-                    print(
-                        " Light curve plot failed; logging the error "
-                        "and continuing the batch."
+                    if fit is None:
+                        raise RuntimeError("Time-integrated spectral fit returned no result")
+                    session["spectral_result"] = fit
+                    if fit is not None:
+                        _add_spectral_result_to_batch_row(record, "time_integrated", fit)
+                if "spectral_time_resolved" in selected_analyses:
+                    stage = "spectral_time_resolved"
+                    options = batch_options["spectral_time_resolved"]
+                    fit = spectral_fitting.run(
+                        session, mode="time_resolved",
+                        interval_mode=options["interval_mode"],
+                        interval_input=options["interval_input"],
+                        model=options["model"], statistic=options["statistic"],
+                        method=options.get("method", "TNC"),
                     )
-                    print(f" Error: {type(exc).__name__}: {exc}")
+                    if fit is None:
+                        raise RuntimeError("Time-resolved spectral fit returned no result")
+                    session["spectral_result"] = fit
+                    if fit is not None:
+                        intervals = _spectral_interval_rows(record, fit)
+                        if not intervals:
+                            raise RuntimeError("Time-resolved fit produced no intervals")
+                        spectral_interval_rows.extend(intervals)
+                        record.update({
+                            "time_resolved_model": options["model"],
+                            "time_resolved_statistic": options["statistic"],
+                            "time_resolved_method": options.get("method", "TNC"),
+                            "time_resolved_quality_flagged": any(
+                                bool(getattr(item, "quality_flags", None)) for item in fit.resolved_results
+                            ),
+                            "time_resolved_fit_status": "completed",
+                            "time_resolved_optimizer_status": (
+                                "nonconverged_present" if any(
+                                    getattr(item, "optimizer_success", None) is False
+                                    for item in fit.resolved_results
+                                ) else "unknown_present" if any(
+                                    getattr(item, "optimizer_success", None) is None
+                                    for item in fit.resolved_results
+                                ) else "all_converged"
+                            ),
+                            "time_resolved_parameter_bound_status": (
+                                "at_bound" if any(
+                                    str(flag).startswith(("parameter_at_lower_bound:",
+                                                          "parameter_at_upper_bound:"))
+                                    for item in fit.resolved_results
+                                    for flag in (getattr(item, "quality_flags", None) or [])
+                                ) else "no_bound_flag_recorded"
+                            ),
+                            "time_resolved_quality_status": (
+                                "flagged" if any(
+                                    bool(getattr(item, "quality_flags", None))
+                                    for item in fit.resolved_results
+                                ) else "no_flags_recorded"
+                            ),
+                            "time_resolved_interval_mode": options["interval_mode"],
+                            "time_resolved_interval_count": len(intervals),
+                            "time_resolved_completed": bool(intervals),
+                        })
+                if "lightcurve" in selected_analyses:
+                    for mode in batch_options.get("lightcurve_modes", []):
+                        stage = f"lightcurve_{mode}"
+                        try:
+                            lightcurve_plot.run(session, mode=mode)
+                        except Exception as exc:
+                            _write_batch_analysis_error_log(
+                                parent_trigger, stage, exc, output_dir=output_root
+                            )
+                            record[f"lightcurve_{mode}_created"] = False
+                            record[f"lightcurve_{mode}_error"] = str(exc)
+                            record["status"] = "partial"
+                        else:
+                            record[f"lightcurve_{mode}_created"] = True
+                if record["status"] != "partial":
+                    record["status"] = "completed"
+                record["failure_stage"] = None
+        except Exception as exc:
+            record["status"] = "error"
+            record["failure_stage"] = stage
+            record["error"] = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, GRB_name.MissingDetectorFilesError):
+                _write_batch_missing_files_log(exc, output_dir=output_root)
+            _write_batch_analysis_error_log(
+                trigger_name or record.get("parent_trigger_name") or event_id,
+                stage, exc, output_dir=output_root,
+            )
+            print(f"Event {event_id} failed at {stage}: {exc}")
+        finally:
+            batch_rows.append(record)
+            _write_batch_tables(batch_rows, spectral_interval_rows, output_file)
+            print(f"Catalog event {event_id}: {record['status']}")
 
-                    _write_batch_analysis_error_log(
-                        trigger_name,
-                        f"lightcurve_{lightcurve_mode}",
-                        exc,
-                    )
-
-                    batch_row[f"lightcurve_{lightcurve_mode}_created"] = False
-                    batch_row[f"lightcurve_{lightcurve_mode}_error"] = str(exc)
-                    continue
-
-                batch_row[f"lightcurve_{lightcurve_mode}_created"] = True       
-
-        batch_rows.append(batch_row)           
-
-    # Result dictionaries may contain different analysis-specific fields;
-    # DataFrame construction forms their column union and leaves unused values missing.
     results = pd.DataFrame(batch_rows)
-
     print("\nBatch results:")
     print(results)
-
-    output_dir = Path("OUT_DIR") / "batch_results"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    output_file = output_dir / "batch_results.csv"
-    results.to_csv(output_file, index=False)
-
-    print(f"\nSaved batch results: {output_file}")                     
+    print(f"Saved batch results: {output_file}")
+    if spectral_interval_rows:
+        print("Saved time-resolved interval results:", output_file.with_name(
+            f"{output_file.stem}_time_resolved_intervals.csv"
+        ))
+    return results
 
 def main():
 
@@ -1126,7 +1635,11 @@ def main():
         print(manifest)
         print(manifest.dtypes)
 
-        first_burst_dir = _batch_burst_dir_from_row(manifest.iloc[0])
+        first_burst_dir = (
+            (Path(args.output_root).expanduser().resolve()
+             if args.output_root else Path.home() / "MURAL_batch_results")
+            / "batch_setup" / "data"
+        )
 
         print("\nBatch preprocess inputs")
         print(
@@ -1154,6 +1667,22 @@ def main():
 
         batch_options = {}
 
+        print("\nChoose fallback localization energy band:")
+        print("  1. Standard (~50–300 keV) [default]")
+        print("  2. Low (~10–50 keV; legacy Band Soft)")
+
+        localization_choice = input(
+            "Selection [1]: "
+        ).strip()
+
+        if localization_choice in ("", "1"):
+            batch_options["localization_channels"] = "standard"
+        elif localization_choice == "2":
+            batch_options["localization_channels"] = "low"
+        else:
+            print("Invalid localization energy-band selection.")
+            return 0
+
         if "duration" in selected_analyses:
             duration_modes = choose_batch_duration_modes()
 
@@ -1178,9 +1707,17 @@ def main():
                 print("Time-integrated spectral fitting was selected, but no statistic was chosen.")
                 return 0
 
+            print("\nChoose batch time-integrated spectral fit method:")
+            spectral_method = choose_spectral_method()
+
+            if spectral_method is None:
+                print("Time-integrated spectral fitting was selected, but no method was chosen.")
+                return 0
+
             batch_options["spectral_time_integrated"] = {
                 "model": spectral_model,
                 "statistic": spectral_statistic,
+                "method": spectral_method,
             }
 
         if "spectral_time_resolved" in selected_analyses:
@@ -1214,12 +1751,20 @@ def main():
                 print("Time-resolved spectral fitting was selected, but no statistic was chosen.")
                 return 0
 
+            print("\nChoose batch time-resolved spectral fit method:")
+            spectral_method = choose_spectral_method()
+
+            if spectral_method is None:
+                print("Time-resolved spectral fitting was selected, but no method was chosen.")
+                return 0
+
             batch_options["spectral_time_resolved"] = {
                 "interval_mode": interval_mode,
                 "interval_input": interval_input,
                 "model": spectral_model,
                 "statistic": spectral_statistic,
-            }            
+                "method": spectral_method,
+            }
 
         if "lightcurve" in selected_analyses:
             lightcurve_modes = choose_batch_lightcurve_modes()
@@ -1228,7 +1773,7 @@ def main():
                 print("Light curve plotting was selected, but no light curve modes were chosen.")
                 return 0
 
-            batch_options["lightcurve_modes"] = lightcurve_modes            
+            batch_options["lightcurve_modes"] = lightcurve_modes
 
         print("Selected batch options:")
         for key, value in batch_options.items():
@@ -1239,10 +1784,23 @@ def main():
             selected_analyses,
             batch_options,
             batch_preprocess_config=batch_preprocess_config,
+            output_root=args.output_root,
+            archive_root=args.archive_root,
         )
 
         return 0
-    
+
+    single_root = (Path(args.output_root).expanduser().resolve()
+                   if args.output_root else Path.home() / "MURAL_single_bursts")
+    explicit_names = _catalog_detectors_override({"det": args.detectors})
+    if (args.ra is None) != (args.dec is None):
+        print("Error: provide both --ra and --dec, or neither.")
+        return 1
+    coordinate_override = (None if args.ra is None else {
+        "ra": args.ra, "dec": args.dec,
+        "localization_source": "CLI RA/Dec",
+    })
+    chosen_names = None
     if args.local_data_dir is not None:
         burst_dir = Path(args.local_data_dir).expanduser().resolve()
 
@@ -1252,13 +1810,18 @@ def main():
 
         print(f"\nUsing local data directory: {burst_dir}")
 
-        preprocess_config = data_redux.configure_preprocess_defaults(
-            burst_dir
-        )
-
+        local_output = single_root / "local" / burst_dir.parent.name
+        with analysis_output_directory(burst_dir, local_output):
+            preprocess_config = data_redux.configure_preprocess_defaults(burst_dir)
         if preprocess_config is None:
             print("Preprocess configuration failed. Stopping.")
             return 1
+        chosen_names, _ = _catalog_local_detector_selection(
+            burst_dir, event_t0=args.event_t0,
+            localization_override=coordinate_override,
+            detector_override=explicit_names,
+            use_bgo=preprocess_config.use_bgo,
+        )
 
     else:
         user_input = input("Enter GRB name or burst number: ").strip()
@@ -1270,7 +1833,7 @@ def main():
             print("Error: input must be 9 digits.")
             return 1
 
-        preprocess_burst_dir = _batch_burst_dir_from_trigger(user_input)
+        preprocess_burst_dir = single_root / f"GRB{user_input}" / "data"
 
         print("\nPreprocess inputs")
         print(
@@ -1286,20 +1849,55 @@ def main():
             print("Preprocess configuration failed. Stopping.")
             return 1
 
-        burst_dir = GRB_name.run(
+        print("\nChoose fallback localization energy band:")
+        print("  1. Standard (~50–300 keV) [default]")
+        print("  2. Low (~10–50 keV; legacy Band Soft)")
+
+        localization_choice = input("Selection [1]: ").strip()
+
+        if localization_choice in ("", "1"):
+            localization_channels = "standard"
+        elif localization_choice == "2":
+            localization_channels = "low"
+        else:
+            print("Invalid localization energy-band selection.")
+            return 1
+
+        prepared = GRB_name.run(
             user_input,
             use_bgo=preprocess_config.use_bgo,
+            localization_channels=localization_channels,
+            localization_override=coordinate_override,
+            detector_override=explicit_names,
+            event_t0=args.event_t0,
+            output_root=single_root,
+            return_selection=True,
         )
-
-        if not burst_dir:
+        if prepared is not None:
+            burst_dir, chosen_names = prepared
+        if not prepared:
             print("Stopping (could not prepare GRB data).")
             return 1
 
-    prep = data_redux.run(burst_dir)
+    context = (analysis_output_directory(burst_dir, local_output)
+               if args.local_data_dir is not None else nullcontext())
+    with context:
+        specs = build_detector_specs(
+            inventory_detectors(burst_dir), chosen_names,
+            nai_energy_range=(preprocess_config.nai_emin, preprocess_config.nai_emax),
+            bgo_energy_range=(preprocess_config.bgo_emin, preprocess_config.bgo_emax),
+        )
+        return _run_single_analysis_loop(burst_dir, args.event_t0, specs)
+
+
+def _run_single_analysis_loop(burst_dir, event_t0, detector_specs):
+    """Execute one selected, configured event; never reinventory detectors."""
+    prep = data_redux.run(burst_dir, event_t0=event_t0,
+                          detector_specs=detector_specs)
     if not prep:
         print("Stopping (data reduction failed).")
         return 1
-    
+
     session = {
         'prep': prep,
         'bb_result': None,
@@ -1311,10 +1909,12 @@ def main():
 
     print("\nRunning Bayesian Blocks (pipeline step)...")
     session["bb_result"] = BB_analysis.run(session)
+
+
     if session["bb_result"] is None:
         print("Stopping (Bayesian Blocks failed).")
         return 1
-    
+
     print("\nRunning background fitting (pipeline step)...")
     session["bkgd_fit"] = bkgd_fit.run(session)
     if session["bkgd_fit"] is None:
@@ -1337,9 +1937,9 @@ def main():
         if not (1 <= idx <= len(ANALYSES)):
             print('Please enter a number.')
             continue
-        
+
         label, fn = ANALYSES[idx - 1]
-        
+
         if label == 'Light curve plotting':
             run_lightcurve_menu(session)
             continue
@@ -1362,7 +1962,7 @@ def main():
             if result is not None:
                 print('Re-running background fitting with updated Bayesian Blocks...')
                 session["bkgd_fit"] = bkgd_fit.run(session)
-                
+
         elif fn == MGF_temp_test.run:
             session["mgf_temp_result"] = result
 

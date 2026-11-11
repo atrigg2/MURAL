@@ -23,54 +23,48 @@ class GbmDetectorFiles:
     response_path: Path | None
 
 
-def inventory_detectors(
-    burst_dir: Path,
-) -> dict[str, GbmDetectorFiles]:
+def inventory_detectors(burst_dir: Path) -> dict[str, GbmDetectorFiles]:
+    """Inventory the newest TTE and the preferred suitable response per GBM detector.
 
-    """Inventory GBM detector TTE files and matching response files.
-
-    Detectors with TTE data are included even when no response file is
-    available. Analyses that require a response can enforce that requirement
-    later.
-
-    Args:
-        burst_dir (pathlib.Path): Directory containing GBM burst data products.
-
-    Returns:
-        dict[str, GbmDetectorFiles]: Mapping from detector name to inventoried
-            detector files.
+    Time-dependent RSP2 is preferred to RSP; CTIME responses are never
+    substituted for CSPEC/TTE spectral analysis. A response may be unavailable.
     """
-
     burst_dir = Path(burst_dir)
-
-    files = sorted(burst_dir.glob("*"))
+    detector_re = re.compile(r"_(n[0-9]|na|nb|b0|b1)_", re.IGNORECASE)
+    version_re = re.compile(r"_v(\d+)\.(?:fit|rsp2?)$", re.IGNORECASE)
     tte_map = {}
     response_map = {}
 
-    detector_re = re.compile(
-        r"_(n[0-9]|na|nb|b0|b1)_",
-        re.IGNORECASE,
-    )
-
-    for path in files:
-        match = detector_re.search(path.name)
-
+    for path in sorted(burst_dir.glob("*")):
+        if not path.is_file():
+            continue
+        filename = path.name.lower()
+        match = detector_re.search(filename)
         if match is None:
             continue
-
         detector = match.group(1).lower()
-        filename = path.name.lower()
+        version_match = version_re.search(filename)
+        version = int(version_match.group(1)) if version_match else -1
 
-        if "_tte_" in filename:
-            tte_map[detector] = path
-        elif filename.endswith(".rsp2") or filename.endswith(".rsp"):
-            response_map[detector] = path
+        if "_tte_" in filename and filename.endswith(".fit"):
+            rank = (version, filename)
+            if detector not in tte_map or rank > tte_map[detector][0]:
+                tte_map[detector] = (rank, path)
+        elif filename.endswith((".rsp2", ".rsp")):
+            if "_ctime_" in filename:
+                continue
+            if "_cspec_" not in filename and "_tte_" not in filename:
+                continue
+            rank = (int(filename.endswith(".rsp2")), version, filename)
+            if detector not in response_map or rank > response_map[detector][0]:
+                response_map[detector] = (rank, path)
 
     return {
         detector: GbmDetectorFiles(
             name=detector,
-            tte_path=tte_path,
-            response_path=response_map.get(detector),
+            tte_path=entry[1],
+            response_path=(response_map[detector][1]
+                           if detector in response_map else None),
         )
-        for detector, tte_path in tte_map.items()
+        for detector, entry in tte_map.items()
     }

@@ -18,6 +18,31 @@ COLUMN_ALIASES: Dict[str, str] = {
     "trigger_number": "trigger_name",
     "name": "trigger_name",
     "bn": "trigger_name",
+    "burstname": "trigger_name",
+    "burst_name": "trigger_name",
+
+    "eventmet": "event_met",
+    "event_met": "event_met",
+    "met": "event_met",
+
+    "eventutc": "event_utc",
+    "event_utc": "event_utc",
+
+    "bb_dur": "bb_dur",
+    "det": "det",
+
+    "mostprobablesource": "most_probable_source",
+    "most_probable_source": "most_probable_source",
+
+    "other_detection": "other_detection",
+
+    "parent_trigger": "parent_trigger_name",
+    "parenttrigger": "parent_trigger_name",
+    "parent_trigger_name": "parent_trigger_name",
+    "parenttriggername": "parent_trigger_name",
+    "parent_data_dir": "parent_data_dir",
+    "parentdatadir": "parent_data_dir",
+
     "data_dir": "data_dir",
     "data_directory": "data_dir",
     "burst_dir": "data_dir",
@@ -79,7 +104,28 @@ def load_burst_manifest(path) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Burst manifest not found: {path}")
 
-    table = pd.read_csv(path, comment="#")
+    # Read the header first so identifier/time columns can be preserved as text.
+    # This prevents trigger names such as 080822529 from losing leading zeros
+    # during pandas dtype inference.
+    header = pd.read_csv(path, comment="#", nrows=0)
+
+    string_columns = {}
+    for column in header.columns:
+        normalized = _normalize_column_name(column)
+
+        if normalized in {
+            "trigger_name",
+            "parent_trigger_name",
+            "event_met",
+            "event_utc",
+        }:
+            string_columns[column] = "string"
+
+    table = pd.read_csv(
+        path,
+        comment="#",
+        dtype=string_columns,
+    )
 
     if table.empty:
         raise ValueError(f"Burst manifest is empty: {path}")
@@ -91,24 +137,78 @@ def load_burst_manifest(path) -> pd.DataFrame:
         for column in table.columns
     })
 
-    if "trigger_name" not in table.columns:
+    if (
+        "trigger_name" not in table.columns
+        and "event_met" not in table.columns
+    ):
         raise ValueError(
-            "Burst manifest must contain a trigger column. "
-            "Accepted names include: trigger_name, trigger, trigger_number, name, bn."
+            "Burst manifest must contain either a trigger column or an EventMET column."
         )
 
-    table["trigger_name"] = table["trigger_name"].astype(str).str.strip()
+    # Trigger names are optional for catalog events because untriggered SGR
+    # bursts do not have their own GBM trigger identifier.
+    if "trigger_name" in table.columns:
+        trigger_names = table["trigger_name"].astype("string").str.strip()
+        table["trigger_name"] = trigger_names.mask(trigger_names == "")
+    if "parent_trigger_name" in table.columns:
+        parents = table["parent_trigger_name"].astype("string").str.strip()
+        table["parent_trigger_name"] = parents.mask(parents == "")
 
-    # Normalize optional per-burst data directories. Blank entries remain
-    # missing so the batch pipeline can fall back to normal data acquisition.
-    if "data_dir" in table.columns:
-        data_dirs = table["data_dir"].astype("string").str.strip()
-        table["data_dir"] = data_dirs.mask(data_dirs == "")
+    # EventMET is the event-level time identifier for catalog-driven analysis.
+    # The catalog uses a trailing '*' to mark saturated events, so preserve
+    # that information separately before converting MET to numeric.
+    if "event_met" in table.columns:
+        event_met_text = table["event_met"].astype("string").str.strip()
 
-    bad_triggers = table["trigger_name"].isna() | (table["trigger_name"] == "")
-    if bad_triggers.any():
-        bad_rows = table.index[bad_triggers].tolist()
-        raise ValueError(f"Burst manifest contains empty trigger names at rows: {bad_rows}")
+        table["saturated"] = (
+            event_met_text
+            .str.endswith("*")
+            .fillna(False)
+        )
+
+        event_met_text = event_met_text.str.replace(
+            r"\*$",
+            "",
+            regex=True,
+        )
+
+        event_met = pd.to_numeric(
+            event_met_text,
+            errors="coerce",
+        )
+
+        bad_met = event_met.isna()
+        if bad_met.any():
+            bad_rows = table.index[bad_met].tolist()
+            bad_values = table.loc[bad_met, "event_met"].tolist()
+            raise ValueError(
+                "Burst manifest contains invalid EventMET values "
+                f"at rows {bad_rows}: {bad_values}"
+            )
+
+        table["event_met"] = event_met
+
+    # Every manifest row must identify an event by either a trigger name or
+    # EventMET. Catalog events may legitimately lack a trigger name.
+    has_trigger = (
+        table["trigger_name"].notna()
+        if "trigger_name" in table.columns
+        else pd.Series(False, index=table.index)
+    )
+
+    has_event_met = (
+        table["event_met"].notna()
+        if "event_met" in table.columns
+        else pd.Series(False, index=table.index)
+    )
+
+    bad_events = ~(has_trigger | has_event_met)
+    if bad_events.any():
+        bad_rows = table.index[bad_events].tolist()
+        raise ValueError(
+            "Burst manifest contains rows with neither a trigger name "
+            f"nor EventMET: {bad_rows}"
+        )
 
     # Convert optional source coordinates to numeric values here so invalid
     # localization entries fail before detector selection begins downstream.

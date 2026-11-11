@@ -33,14 +33,13 @@ import numpy as np
 
 from scipy.stats import norm, poisson
 
-from gdt.core.binning.unbinned import bin_by_time
 from gdt.core.background.primitives import BackgroundSpectrum
 from gdt.core.data_primitives import EnergyBins, Gti
 from gdt.core.pha import Pha
 from gdt.core.simulate.pha import PhaSimulator
-from gdt.missions.fermi.gbm.collection import GbmDetectorCollection
 
 from . import spectral_fitting
+from .missions import get_adapter
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +182,7 @@ def _prepare_fit_products(
     ) = spectral_fitting._load_detector_collections(
         burst_dir,
         use_bgo=cfg.use_bgo,
+        detector_specs=session["prep"].detector_specs,
     )
 
     if list(
@@ -195,76 +195,17 @@ def _prepare_fit_products(
             "and the reconstructed detector collection."
         )
 
-    phaiis = []
-    rsps = []
-
-    for (
-        tte_file,
-        rsp_file,
-    ) in zip(
-        tte_files,
-        rsp_files,
-    ):
-        tte_ts = tte_file.slice_time(
-            [
-                cfg.bkg_t0,
-                cfg.bkg_t1,
-            ]
-        )
-
-        phaii = tte_ts.to_phaii(
-            bin_by_time,
-            bb_result.dt,
-            time_ref=0.0,
-        )
-
-        phaiis.append(
-            phaii
-        )
-
-        if hasattr(
-            rsp_file,
-            "extract_drm",
-        ):
-            rsps.append(
-                rsp_file.extract_drm(
-                    atime=0.0
-                )
-            )
-        else:
-            rsps.append(
-                rsp_file
-            )
-
-    files = GbmDetectorCollection.from_list(
-        phaiis,
-        names=detectors,
+    specs = [spec for spec in session["prep"].detector_specs
+             if spec.name in detectors]
+    if [spec.name for spec in specs] != list(detectors):
+        raise ValueError("GOF detector order differs from spectral fit")
+    pha_list, rsp_list = get_adapter(specs[0]).build_spectral_fit_products(
+        specs, tte_files, rsp_files,
+        src_range=src_range,
+        background_range=(cfg.bkg_t0, cfg.bkg_t1),
+        event_t0=session["prep"].event_t0,
+        bin_rate=bb_result.dt,
     )
-
-    rsps = GbmDetectorCollection.from_list(
-        rsps,
-        names=detectors,
-    )
-
-    phas = files.to_pha(
-        time_ranges=src_range,
-        nai_kwargs={
-            "energy_range": (
-                cfg.nai_emin,
-                cfg.nai_emax,
-            ),
-        },
-        bgo_kwargs={
-            "energy_range": (
-                cfg.bgo_emin,
-                cfg.bgo_emax,
-            ),
-        },
-    )
-
-    # In the installed GDT version, to_pha() already returns a Python list.
-    pha_list = phas
-    rsp_list = rsps.to_list()
 
     bkgds = [
         session[

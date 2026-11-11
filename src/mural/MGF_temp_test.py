@@ -85,50 +85,27 @@ def _build_summed_background(session):
     if bkgd_result is None:
         raise ValueError("session['bkgd_fit'] is required for MGF temporal tests.")
 
-    nai_lc_bkgd = bkgd_result.nai.integrated_background
-
-    if bkgd_result.bgo is None:
-        rates = np.asarray(nai_lc_bkgd.rates, dtype=float)
-        rate_unc = np.asarray(nai_lc_bkgd.rate_uncertainty, dtype=float)
-
-        return BackgroundRates(
-            rates[:, None],
-            rate_unc[:, None],
-            nai_lc_bkgd.tstart,
-            nai_lc_bkgd.tstop,
-            np.array([0.0]),
-            np.array([1.0]),
-            exposure=nai_lc_bkgd.exposure,
+    groups = list(bkgd_result.groups.values())
+    if not groups:
+        raise ValueError("No fitted detector background groups")
+    backgrounds = [group.integrated_background for group in groups]
+    reference = backgrounds[0]
+    rate_arrays, variance_arrays = [], []
+    for background in backgrounds:
+        if not (np.allclose(background.tstart, reference.tstart) and
+                np.allclose(background.tstop, reference.tstop)):
+            raise ValueError("Detector-group background time grids differ")
+        rate_arrays.append(np.asarray(background.rates, dtype=float).reshape(-1))
+        variance_arrays.append(
+            np.asarray(background.rate_uncertainty, dtype=float).reshape(-1) ** 2
         )
-
-    bgo_lc_bkgd = bkgd_result.bgo.integrated_background
-
-    if len(nai_lc_bkgd.tstart) != len(bgo_lc_bkgd.tstart):
-        raise ValueError("NaI and BGO background light curves have different numbers of bins.")
-
-    if not (
-        np.allclose(nai_lc_bkgd.tstart, bgo_lc_bkgd.tstart) and
-        np.allclose(nai_lc_bkgd.tstop, bgo_lc_bkgd.tstop)
-    ):
-        raise ValueError("NaI and BGO background light curves are not time-aligned.")
-
-    rates = np.asarray(nai_lc_bkgd.rates, dtype=float) + np.asarray(bgo_lc_bkgd.rates, dtype=float)
-
-    # Treat the NaI and BGO background uncertainties as independent, so their
-    # variances add when the detector-group background rates are combined.
-    rate_unc = np.sqrt(
-        np.asarray(nai_lc_bkgd.rate_uncertainty, dtype=float) ** 2 +
-        np.asarray(bgo_lc_bkgd.rate_uncertainty, dtype=float) ** 2
-    )
-
+    rates = np.sum(rate_arrays, axis=0)
+    uncertainties = np.sqrt(np.sum(variance_arrays, axis=0))
     return BackgroundRates(
-        rates[:, None],
-        rate_unc[:, None],
-        nai_lc_bkgd.tstart,
-        nai_lc_bkgd.tstop,
-        np.array([0.0]),
-        np.array([1.0]),
-        exposure=nai_lc_bkgd.exposure,
+        rates[:, None], uncertainties[:, None],
+        reference.tstart, reference.tstop,
+        np.array([0.0]), np.array([1.0]),
+        exposure=reference.exposure,
     )
 
 

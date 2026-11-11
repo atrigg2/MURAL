@@ -9,8 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, List, Any
 
-from gdt.missions.fermi.gbm.tte import GbmTte
-
 import re
 
 from .config_loader import (
@@ -20,6 +18,7 @@ from .config_loader import (
 )
 from .detectors import DetectorSpec, PreparedDetector
 from .missions.fermi_gbm.adapter import build_detector_specs
+from .missions import get_adapter
 from .missions.fermi_gbm.inventory import inventory_detectors
 
 
@@ -84,7 +83,13 @@ class PreprocessResult:
     prepared_detectors: List[PreparedDetector]
     merged_tte: Any                 # merged source-sliced TTE
     nai_backgrounds: List[Any]      # NaI background-sliced TTEs (kept separate)
-    bgo_background: Optional[Any]   # BGO background-sliced TTE (kept separate, if present)
+    bgo_background: Optional[Any]   # Original refactor compatibility field
+    event_t0: float = 0.0            # Analysis-event offset relative to trigger
+
+    @property
+    def timing_detectors(self) -> List[PreparedDetector]:
+        """The detector-resolved timing streams designated by mission adapters."""
+        return [d for d in self.prepared_detectors if d.spec.use_for_timing]
 
 
 def _prompt_float(prompt: str, default: float) -> float:
@@ -347,150 +352,107 @@ def load_preprocess_config(burst_dir):
     return cfg
 
 
-def run(burst_dir):
+def event_time_from_met(burst_dir, event_met):
+    """Compatibility entry point for Fermi MET conversion (GBM mission layer)."""
+    from .missions.fermi_gbm.adapter import event_time_from_met as convert
+    return convert(burst_dir, event_met)
 
-    """Preprocess one burst dataset for downstream analysis.
+
+def run(burst_dir, event_t0=0.0, *, detector_specs=None):
+    """Prepare selected detector streams using the registered mission adapter.
 
     Args:
-        burst_dir (str or pathlib.Path): Directory containing the burst TTE
-            files and associated defaults configuration.
-
-    Returns:
-        PreprocessResult | None: Merged source TTE data, detector-specific
-            background data, and the effective configuration, or ``None`` when
-            configuration or required NaI data are unavailable.
+        burst_dir: Burst data/config directory.
+        event_t0: Analysis-event offset from the instrument trigger (seconds).
+        detector_specs: Explicit mission-adapted selection. If absent, GBM
+            inventory discovery is retained for existing single-burst callers.
     """
-
     burst_dir = Path(burst_dir)
-
     if not burst_dir.exists():
         print(f"Error: burst_dir not found: {burst_dir}")
         return None
 
     cfg = load_preprocess_config(burst_dir)
-
     if cfg is None:
         return None
 
-    # ---- Find detector files that were downloaded ----
-    n_detect, b_detect = _find_detector_files(cfg.burst_dir)
+    event_t0 = float(event_t0)
+    source_time_range = [event_t0 + cfg.src_t0, event_t0 + cfg.src_t1]
+    background_time_range = [event_t0 + cfg.bkg_t0, event_t0 + cfg.bkg_t1]
+    print(f"Analysis event T0: {event_t0:.6f} s relative to trigger")
 
-    if not n_detect:
-        print(f"Error: No NaI TTE files found in {cfg.burst_dir}")
-        print("Tip: we may need to adjust the filename matching in preprocess._find_detector_files().")
-        return None
+    if detector_specs is None:
+        # Existing GBM entry points may omit explicit selection. Only the GBM
+        # adapter knows the detector identifiers and energy-band group policy.
+        inventory = inventory_detectors(cfg.burst_dir)
+        from .missions.fermi_gbm.settings import GBM_NAI_DETECTORS, GBM_BGO_DETECTORS
+        chosen = [name for name in GBM_NAI_DETECTORS if name in inventory]
+        if cfg.use_bgo:
+            chosen += [name for name in GBM_BGO_DETECTORS if name in inventory][:1]
+        detector_specs = build_detector_specs(
+            inventory,
+            chosen,
+            nai_energy_range=(cfg.nai_emin, cfg.nai_emax),
+            bgo_energy_range=(cfg.bgo_emin, cfg.bgo_emax),
+        )
 
-    print(f"\nFound {len(n_detect)} NaI TTE files.")
+    detector_specs = list(detector_specs)
+    if not detector_specs:
+        raise ValueError("Preprocessing requires at least one detector specification")
+    if len({spec.name for spec in detector_specs}) != len(detector_specs):
+        raise ValueError("Duplicate detector names in detector_specs")
+    if len({Path(spec.tte_path) for spec in detector_specs}) != len(detector_specs):
+        raise ValueError("Duplicate detector file paths in detector_specs")
 
-    if cfg.use_bgo:
-        if b_detect:
-            print(f"Found {len(b_detect)} BGO TTE file(s).")
-        else:
-            print("Found 0 BGO TTE files (continuing without BGO).")
-    else:
-        print("BGO data disabled by preprocess configuration.")
-        b_detect = []
-
-    # Build the new generic detector representation in the exact detector
-    # order used by the existing GBM preprocessing path. Downstream modules
-    # continue using the legacy NaI/BGO products until they are migrated.
-    inventory = inventory_detectors(cfg.burst_dir)
-
-    detector_by_tte_path = {
-        files.tte_path.resolve(): detector
-        for detector, files in inventory.items()
-    }
-
-    selected_tte_paths = list(n_detect)
-
-    if cfg.use_bgo and b_detect:
-        selected_tte_paths.append(b_detect[0])
-
-    detector_order = []
-
-    for path in selected_tte_paths:
-        detector = detector_by_tte_path.get(path.resolve())
-
-        if detector is None:
-            raise RuntimeError(
-                "GBM detector inventory could not identify TTE file: "
-                f"{path}"
-            )
-
-        detector_order.append(detector)
-
-    detector_specs = build_detector_specs(
-        inventory,
-        detector_order,
-        nai_energy_range=(cfg.nai_emin, cfg.nai_emax),
-        bgo_energy_range=(cfg.bgo_emin, cfg.bgo_emax),
-    )
-
-    # Prepare every selected detector through the same common workflow.
-    # Mission-specific behavior has already been reduced to the DetectorSpec
-    # produced by the GBM adapter.
-    prepared_detectors = []
-    merge = []
-
+    adapter = get_adapter(detector_specs[0])
     for spec in detector_specs:
-        tte = GbmTte.open(str(spec.tte_path))
+        if get_adapter(spec) is not adapter:
+            raise ValueError("Mixing missions in one event requires a common timing adapter")
+        if not Path(spec.tte_path).is_file():
+            raise FileNotFoundError(spec.tte_path)
 
-        # Background retains the full detector energy range so downstream
-        # background fitting can apply the detector's configured range.
-        background_tte = tte.slice_time(
-            [cfg.bkg_t0, cfg.bkg_t1]
-        )
-
-        # Source data receive the detector-specific energy selection as early
-        # as possible, followed by the common source time selection.
+    prepared_detectors = []
+    for spec in detector_specs:
+        tte = adapter.open_detector_tte(spec)
+        background_tte = tte.slice_time(background_time_range)
         source_tte = (
-            tte.slice_energy(spec.energy_range)
-               .slice_time([cfg.src_t0, cfg.src_t1])
+            tte.slice_energy(tuple(spec.energy_range))
+               .slice_time(source_time_range)
         )
+        prepared_detectors.append(PreparedDetector(
+            spec=spec, tte=tte, source_tte=source_tte,
+            background_tte=background_tte,
+        ))
 
-        prepared_detectors.append(
-            PreparedDetector(
-                spec=spec,
-                tte=tte,
-                source_tte=source_tte,
-                background_tte=background_tte,
-            )
-        )
+    if not any(d.spec.use_for_timing for d in prepared_detectors):
+        raise ValueError("No detectors selected for timing and duration analysis")
 
-        merge.append(source_tte)
-
-    # Preserve the existing PreprocessResult compatibility fields while
-    # downstream consumers are migrated to prepared_detectors.
+    # Original refactor's compatibility fields remain for existing consumers;
+    # primary scientific access is through prepared_detectors/timing_detectors.
     nai_backgrounds = [
-        detector.background_tte
-        for detector in prepared_detectors
-        if detector.spec.background_group == "nai"
+        d.background_tte for d in prepared_detectors
+        if d.spec.background_group == "nai"
     ]
-
     bgo_backgrounds = [
-        detector.background_tte
-        for detector in prepared_detectors
-        if detector.spec.background_group == "bgo"
+        d.background_tte for d in prepared_detectors
+        if d.spec.background_group == "bgo"
     ]
-
     if len(bgo_backgrounds) > 1:
-        raise RuntimeError(
-            "Fermi GBM preprocessing currently supports at most one "
-            "selected BGO detector."
-        )
+        raise ValueError("Current GBM legacy result supports one BGO detector")
+    bgo_background = bgo_backgrounds[0] if bgo_backgrounds else None
 
-    bgo_bkgd = bgo_backgrounds[0] if bgo_backgrounds else None
-
-    # Use GDT's full uniqueness check so overlapping detector time ranges do not
-    # cause valid source events to be masked during the merged event stream.
-    tte_merge = GbmTte.merge(merge, force_unique=True)
-
+    # Preserve GBM's validated uniqueness implementation. BB/T90 never use
+    # the merged timestamps or merged deadtime for detector-resolved analysis.
+    merged_tte = adapter.merge_detector_sources(
+        [d.source_tte for d in prepared_detectors]
+    )
     print("Preprocess complete: source slices prepared and merged.")
     return PreprocessResult(
         config=cfg,
         detector_specs=detector_specs,
         prepared_detectors=prepared_detectors,
-        merged_tte=tte_merge,
+        merged_tte=merged_tte,
         nai_backgrounds=nai_backgrounds,
-        bgo_background=bgo_bkgd,
+        bgo_background=bgo_background,
+        event_t0=event_t0,
     )

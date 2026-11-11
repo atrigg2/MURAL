@@ -20,6 +20,8 @@ class DetectorSpec:
         energy_range (tuple[float, float]): Analysis energy range in keV.
         background_group (str): Identifier for the group whose detectors share
             background-model selection and fitting behavior.
+        use_for_timing (bool): Whether this detector contributes to the
+            timing/duration event stream. Assigned by the mission adapter.
     """
 
     name: str
@@ -29,6 +31,7 @@ class DetectorSpec:
     response_path: Path | None
     energy_range: tuple[float, float]
     background_group: str
+    use_for_timing: bool = True
 
 
 @dataclass
