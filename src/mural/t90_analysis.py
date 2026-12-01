@@ -38,21 +38,31 @@ class DurationResult:
     Attributes:
         mode (str): Duration mode, such as ``"t50"``, ``"t90"``, or ``"t100"``.
         duration (float): Measured duration in seconds.
-        duration_err (float): Statistical uncertainty on the duration in seconds.
+        duration_err (float): Approximate counting-only FRMS duration error
+            in seconds; NaN if censored or unavailable, including for T100.
         frac_lo (float): Lower cumulative-count fraction defining the duration.
         frac_hi (float): Upper cumulative-count fraction defining the duration.
-        t_lo (float): Time of the lower cumulative-count crossing in seconds.
-        t_hi (float): Time of the upper cumulative-count crossing in seconds.
-        t_lo_err (float): Statistical uncertainty on the lower crossing time.
-        t_hi_err (float): Statistical uncertainty on the upper crossing time.
-        burst_tstart (float): Start of the Bayesian-Block-defined burst interval.
-        burst_tstop (float): Stop of the Bayesian-Block-defined burst interval.
-        selected_edges: Fine-bin edges used for the duration calculation.
-        selected_counts: Observed counts in the selected fine bins.
-        selected_errors: Statistical count uncertainties for the selected bins.
-        cdf_edges: Cumulative-count fractions evaluated at selected bin edges.
-        cdf_upper: Upper statistical cumulative-fraction curve.
-        cdf_lower: Lower statistical cumulative-fraction curve.
+        t_lo (float): Lower fractional crossing (T50/T90) or interior BB
+            start (T100), in trigger-relative seconds.
+        t_hi (float): Upper fractional crossing (T50/T90) or interior BB
+            stop (T100), in trigger-relative seconds.
+        t_lo_err (float): Approximate FRMS lower-crossing error in seconds.
+        t_hi_err (float): Approximate FRMS upper-crossing error in seconds.
+            Both crossing errors are NaN when unavailable.
+        burst_tstart (float): Interior BB start, in trigger-relative seconds.
+        burst_tstop (float): Interior BB stop, in trigger-relative seconds.
+        selected_edges (np.ndarray): Fine-bin edges in trigger-relative seconds, including
+            partial endpoint bins where required.
+        selected_counts (np.ndarray): Isotonic-projected net counts for T50/T90; observed
+            counts for T100.
+        selected_errors (np.ndarray): Square roots of observed counts, not uncertainties
+            propagated through background subtraction or isotonic projection.
+        cdf_edges (np.ndarray): Cumulative-count fractions evaluated at selected bin edges.
+        cdf_upper (np.ndarray): Upper approximate counting-only FRMS curve, or NaNs.
+        cdf_lower (np.ndarray): Lower approximate counting-only FRMS curve, or NaNs.
+        quality (dict): Estimator, counting-only signal and shape diagnostics,
+            BB provenance and uncertainty method/status. Review flags are not
+            calibrated detection or acceptance thresholds.
     """
 
     mode: str
@@ -104,9 +114,9 @@ def _fast_duration_frms_uncertainty(
     cdf_edges, selected_edges, observed_counts, signed_net_total,
     frac_lo, frac_hi,
 ):
-    """Approximate fixed-interval crossing errors via main-branch TOTVAR FRMS.
+    """Approximate fixed-interval crossing errors using TOTVAR FRMS.
 
-    Apply the main-branch counting-only FRMS band to the *current* anchored
+    Apply the counting-only fractional RMS band to the existing anchored
     isotonic, background-subtracted CDF; do not recompute its central crossings.
     For detector-resolved observed Poisson counts, sigma_total=sqrt(sum(Nobs))
     and FRMS=sigma_total / signed_net_total. Background predictions and the BB
@@ -223,16 +233,21 @@ def _background_counts_on_bins(
 ):
     """Estimate background counts in specified fine time bins.
 
-    Parameters
-    ----------
-    background : BackgroundRates
-        Existing fitted, detector-specific background.
-    emin, emax : float
-        Energy selection for this detector.
-    bin_lo, bin_hi : array-like
-        Lower and upper edges of the fine time bins.
-    bin_exposure : array-like
-        Effective detector exposure in each fine time bin, in seconds.
+    Args:
+        background (:class:`~gdt.core.background.primitives.BackgroundRates`):
+            Detector-specific fitted background.
+        emin (float): Lower energy bound in keV.
+        emax (float): Upper energy bound in keV.
+        bin_lo (np.ndarray): Lower bin edges in trigger-relative seconds.
+        bin_hi (np.ndarray): Upper bin edges in trigger-relative seconds.
+        bin_exposure (np.ndarray): Effective detector exposure per bin in seconds.
+
+    Returns:
+        (np.ndarray): Interpolated background rates multiplied by bin exposure.
+
+    Raises:
+        ValueError: If bin dimensions, rates, or exposures are invalid, or if
+            fine-bin centers extend outside the background interpolation range.
     """
 
     integrated = background.integrate_energy(emin, emax)
@@ -283,12 +298,21 @@ def _background_counts_on_bins(
 
 
 def _duration_detector_counts(session, selected_edges, with_background=True):
-    """Sum NaI source counts and fitted background on an unbroken time grid.
+    """Sum timing-detector counts and predicted background on a common grid.
 
-    GDT computes deadtime separately for each physical detector. Counts are
-    integrated over the configured NaI energy band, but exposure is calculated
-    from each detector's full-energy TTE stream. Never compute duration
-    exposure on a merged multi-detector TTE stream.
+    GDT supplies counts from energy-selected source TTE and exposure from
+    each detector's full-energy TTE, retaining deadtime outside the selected
+    energy band. Never compute duration exposure from merged detector TTE.
+
+    Args:
+        session (dict): Prepared timing streams and, when requested, fitted
+            detector backgrounds.
+        selected_edges: Strictly increasing trigger-relative time edges in s.
+        with_background (bool): Evaluate fitted background counts if True.
+
+    Returns:
+        tuple: Observed counts and predicted background counts per time bin;
+            the latter is zero when background evaluation is disabled.
     """
     from gdt.core.binning.unbinned import bin_by_edges
 
@@ -648,7 +672,8 @@ def _plot_duration_cdf(
         t_hi_u (float): Upper bound on the upper crossing time.
         duration_label (str): Display label such as ``"T50"`` or ``"T90"``.
         duration (float): Measured duration in seconds.
-        duration_err (float): Statistical duration uncertainty in seconds.
+        duration_err (float): Approximate counting-only FRMS duration error
+            in seconds, or NaN when not available.
         burst_dir (str or pathlib.Path, optional): Burst-data directory used
             to determine the plot output location.
         mode (str, optional): Duration mode used in the output filename.
@@ -793,11 +818,24 @@ def _save_duration_timing_config(session, result):
 
 
 def run(session, mode: str = "t90") -> DurationResult:
-    """Measure T50/T90 with the same detector-resolved isotonic net-count CDF.
+    """Measure duration within the interior Bayesian-Blocks interval.
 
-    T100 is the exact BB interior interval width, not a cumulative-percentile
-    measurement. The BB edge source itself still requires an upstream merger
-    audit; that is recorded as a quality limitation rather than hidden.
+    T50 and T90 use the 25--75% and 5--95% crossings of the endpoint-anchored
+    isotonic background-subtracted CDF. T100 is the exact interior BB width
+    (second to penultimate edge), without background subtraction or a
+    percentile-derived duration. Native BB results use detector-resolved
+    timing streams; legacy merged-stream results retain a provenance warning.
+
+    Args:
+        session (dict): Analysis state with ``prep`` and ``bb_result``; T50
+            and T90 also require ``bkgd_fit`` with detector backgrounds.
+        mode (str, optional): ``"t50"``, ``"t90"`` (default), or ``"t100"``.
+
+    Returns:
+        (:class:`~mural.t90_analysis.DurationResult`): Duration, trigger-relative
+            crossing or boundary times,
+            fine-bin products, approximate FRMS errors when available, and
+            quality diagnostics. The CDF plot and timing YAML are saved.
     """
     prep = session.get("prep")
     bb_result = session.get("bb_result")
@@ -870,7 +908,7 @@ def run(session, mode: str = "t90") -> DurationResult:
     )
     quality["fine_bin_width_s"] = float(bb_result.dt)
     quality["endpoint_partial_bins_included"] = True
-    # The central t_lo/t_hi above are unchanged. Apply the main-branch fast
+    # The central t_lo/t_hi above are unchanged. Apply the fast counting-only
     # FRMS crossing band to the existing isotonic CDF only for T50/T90.
     # This is a conditional counting-only approximation, not a calibrated CI.
     t_lo_err = t_hi_err = duration_err = float("nan")

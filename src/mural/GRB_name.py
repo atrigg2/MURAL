@@ -46,12 +46,12 @@ def _get_trigger_catalog_localization(trigger_table):
     """Extract usable localization metadata from a Trigger Catalog table.
 
     Args:
-        trigger_table: Catalog table containing RA, Dec, error radius, and
+        trigger_table (table): Catalog table containing RA, Dec, error radius, and
             localization-source columns.
 
     Returns:
         dict | None: Localization values in degrees, or ``None`` when the
-        table is empty, incomplete, or contains invalid values.
+        table is empty, incomplete, or contains unreadable or NaN coordinates.
     """
 
     if len(trigger_table) == 0:
@@ -85,7 +85,7 @@ def _apply_bgo_preference(selected_detectors, use_bgo):
     """Normalize a detector list and apply the configured BGO preference.
 
     Args:
-        selected_detectors: Detector identifiers selected for the burst.
+        selected_detectors (iterable): Detector identifiers selected for the burst.
         use_bgo (bool): Whether BGO detectors should remain in the selection.
 
     Returns:
@@ -119,15 +119,20 @@ def file_exists(burst_dir, det_name=None, file_type="tte"):
 
     Args:
         burst_dir (str or pathlib.Path): Directory containing burst data files.
-        det_name (str | None): Detector identifier for detector-specific files.
-        file_type (str): Product type to check: ``"tte"``, ``"rsp"``,
-            ``"rsp2"``, ``"response"``, or ``"trigdat"``.
+        det_name (str, optional): Detector identifier, required for detector
+            products. Default is None.
+        file_type (str, optional): Product type to check: ``"tte"``, ``"rsp"``,
+            ``"rsp2"``, ``"response"``, or ``"trigdat"``. Default is ``tte``.
 
     Returns:
         bool: ``True`` when a matching file is present.
 
     Raises:
         ValueError: If ``file_type`` is not supported.
+
+    Note:
+        All three response selectors accept either suitable RSP or RSP2
+        files, excluding CTIME. This checks names, not FITS contents.
     """
 
     burst_dir = Path(burst_dir)
@@ -172,9 +177,14 @@ def download_response_file(trig_finder, burst_dir, det_name):
     available.
 
     Args:
-        trig_finder: GDT trigger finder used to retrieve GBM data products.
+        trig_finder (:class:`~gdt.missions.fermi.gbm.finders.TriggerFinder`):
+            GDT trigger finder used to retrieve GBM data products.
         burst_dir (str or pathlib.Path): Destination burst-data directory.
         det_name (str): GBM detector identifier.
+
+    Note:
+        Download failures are reported; the caller must verify that a suitable
+        response is present. This function does not generate responses.
     """
 
     burst_dir = Path(burst_dir)
@@ -218,10 +228,13 @@ def ensure_detector_files(
     contain only part of the required detector data.
 
     Args:
-        trig_finder: GDT trigger finder used to retrieve GBM data products.
+        trig_finder (:class:`~gdt.missions.fermi.gbm.finders.TriggerFinder`):
+            GDT trigger finder used to retrieve GBM data products.
         burst_dir (str or pathlib.Path): Local burst-data directory.
-        selected_detectors: Detector identifiers required for the analysis.
+        selected_detectors (iterable): Detector identifiers required for the analysis.
         selection_label (str): Description of how the detectors were selected.
+        source_data_dir (str or pathlib.Path, optional): Existing data
+            directory to link products from. Default is None.
 
     Raises:
         RuntimeError: If no detectors were selected.
@@ -326,7 +339,20 @@ def _link_existing_trigger_data(
     burst_dir,
     selected_detectors=None,
 ):
-    """Link TRIGDAT and only the explicitly selected detector products."""
+    """Link existing TRIGDAT and selected detector data into the destination.
+
+    Args:
+        source_dir (str or pathlib.Path): Existing trigger-data directory.
+        burst_dir (str or pathlib.Path): Destination data directory.
+        selected_detectors (iterable, optional): Selected detector names.
+            Default is None (TRIGDAT only).
+
+    Raises:
+        FileNotFoundError: If the source directory does not exist.
+
+    Note:
+        Existing destinations are left unchanged. CTIME responses are excluded.
+    """
 
     source_dir = Path(source_dir)
     burst_dir = Path(burst_dir)
@@ -404,27 +430,39 @@ def run(
     output_root=None,
 ):
 
-    """Prepare one GBM trigger for downstream analysis.
-
-    The function validates the trigger identifier, queries the GBM catalogs,
-    resolves a localization, selects suitable detectors, downloads required
-    data products, and verifies that the local burst directory is complete.
+    """Prepare one GBM trigger using GDT catalogs, localization and finders.
 
     Args:
-        user_input (str | None): Nine-digit GBM trigger identifier. When
-            omitted, the identifier is requested interactively.
-        localization_override (dict | None): Optional localization containing
-            ``ra`` and ``dec`` in degrees, with optional ``error_radius`` and
-            ``localization_source`` fields.
-        use_bgo (bool): Whether BGO detector data may be included.
+        user_input (str, optional): Nine-digit GBM trigger identifier. If None,
+            prompt interactively. Default is None.
+        localization_override (dict, optional): Source RA and Dec in degrees,
+            with optional error_radius and localization_source. Default is None.
+        use_bgo (bool, optional): Include BGO detectors. Default is True.
+        output_name (str, optional): Output directory name. Defaults to GRB plus
+            the nine-digit trigger identifier.
+        source_data_dir (str or pathlib.Path, optional): Existing data directory
+            from which selected products may be linked. Default is None.
+        localization_channels (str, optional): DoL channel preset, ``standard``
+            or ``low``. Default is ``standard``.
+        detector_override (list or tuple, optional): Explicit GBM detector names.
+            Takes precedence over geometric selection, subject to use_bgo.
+            Default is None.
+        event_t0 (float, optional): Event time in seconds relative to the GBM
+            trigger for localization geometry. Default is 0.0.
+        return_selection (bool, optional): Also return selected detector names
+            as an ordered tuple. Default is False.
+        output_root (str or pathlib.Path, optional): Parent directory of the burst
+            output. Default is ``OUT_DIR``.
 
     Returns:
-        pathlib.Path | None: Prepared burst-data directory, or ``None`` when
-        validation, catalog lookup, localization, or file preparation fails.
+        (pathlib.Path or tuple or None): Prepared data directory, or a pair of
+            the directory and selected detector tuple when return_selection
+            is True. None is returned for unsuccessful preparation paths.
 
     Raises:
-        MissingDetectorFilesError: If selected detector files remain missing
-            after download attempts.
+        MissingDetectorFilesError: If required detector files remain missing.
+        ValueError: If an explicit detector override is invalid or empty after
+            applying the BGO preference.
     """
 
     if user_input is None:
@@ -752,25 +790,39 @@ def run_for_trigger(
 ):
 
     """Prepare one GBM trigger without interactive input.
-
-    This batch-oriented wrapper normalizes an optional ``"GRB"`` prefix and
-    delegates catalog lookup, localization, detector selection, and file
-    preparation to :func:`run`.
+    Delegates to :func:`run` after removing an optional GRB prefix.
 
     Args:
-        trigger_name: Nine-digit GBM trigger identifier, optionally prefixed
-            with ``"GRB"``.
-        localization_override (dict | None): Optional localization passed
-            through to :func:`run`.
-        use_bgo (bool): Whether BGO detector data may be included.
+        trigger_name (str): Nine-digit trigger identifier, optionally prefixed
+            with GRB.
+        localization_override (dict, optional): Source RA and Dec in degrees,
+            with optional error_radius and localization_source. Default is None.
+        use_bgo (bool, optional): Include BGO detectors. Default is True.
+        output_name (str, optional): Output directory name. Defaults to GRB plus
+            the nine-digit trigger identifier.
+        source_data_dir (str or pathlib.Path, optional): Existing data directory
+            from which selected products may be linked. Default is None.
+        localization_channels (str, optional): DoL channel preset, ``standard``
+            or ``low``. Default is ``standard``.
+        detector_override (list or tuple, optional): Explicit GBM detector names.
+            Takes precedence over geometric selection, subject to use_bgo.
+            Default is None.
+        event_t0 (float, optional): Event time in seconds relative to the GBM
+            trigger for localization geometry. Default is 0.0.
+        return_selection (bool, optional): Also return selected detector names
+            as an ordered tuple. Default is False.
+        output_root (str or pathlib.Path, optional): Parent directory of the burst
+            output. Default is ``OUT_DIR``.
 
     Returns:
-        pathlib.Path | None: Prepared burst-data directory, or ``None`` when
-        preparation fails.
+        (pathlib.Path or tuple or None): Prepared data directory, or a pair of
+            the directory and selected detector tuple when return_selection
+            is True. None is returned for unsuccessful preparation paths.
 
     Raises:
-        MissingDetectorFilesError: If selected detector files remain missing
-            after download attempts.
+        MissingDetectorFilesError: If required detector files remain missing.
+        ValueError: If an explicit detector override is invalid or empty after
+            applying the BGO preference.
     """
 
     trigger_name = str(trigger_name).strip()

@@ -4,13 +4,21 @@ Two goodness-of-fit methods are supported:
 
 ``kaastra``
     Analytic goodness-of-fit calculation based on the expected value and
-    variance of the Cash statistic following Kaastra (2017).  This is the
-    default method.
+    variance of the Cash statistic following Kaastra (2017). This is the
+    default for P-stat. Channel moments are evaluated by direct Poisson sums
+    and rescaled to GDT's P-stat convention (C = 2 P).
 
 ``monte_carlo``
     Parametric-bootstrap goodness-of-fit calculation.  Spectra are simulated
     from the fitted model, each realization is refit with Nelder-Mead, and the
     observed statistic is compared with the resulting empirical distribution.
+    This is the default for PG-stat and may also be requested for P-stat.
+    P-values are withheld if any simulation/refit fails.
+
+Both methods require the active preprocessing and fitted-background session
+in addition to the completed spectral fit. A native GDT fitter archive alone
+is not a complete input for these diagnostics. GOF is independent of optimizer
+convergence and does not select or certify the optimizer solution.
 
 The Monte Carlo implementation deliberately simulates source and background
 components separately rather than using ``PhaSimulator.simulate_sum()``.  The
@@ -66,7 +74,41 @@ THREE_SIGMA_TWO_SIDED_P = float(2.0 * norm.sf(3.0))
 
 @dataclass
 class SpectralGOFResult:
-    """Store the result of a spectral goodness-of-fit calculation."""
+    """Store spectral goodness-of-fit diagnostics.
+
+    Attributes:
+        method (str): Goodness-of-fit method.
+        model_name (str): Spectral model name.
+        observed_statistic (float): Observed fit statistic.
+        p_value (float): Upper-tail probability, or None if unavailable.
+        degrees_of_freedom (int, optional): Fitted degrees of freedom.
+        n_channels (int, optional): Number of fitted detector channels.
+        expected_statistic (float, optional): Expected P-stat (Kaastra).
+        statistic_variance (float, optional): P-stat variance (Kaastra).
+        statistic_sigma (float, optional): P-stat standard deviation (Kaastra).
+        z (float, optional): Standardized statistic deviation (Kaastra).
+        two_sided_p_value (float, optional): Two-sided tail probability.
+        within_3sigma (bool, optional): Whether the statistic is within three
+            standard deviations (Kaastra), or passes the corresponding
+            two-sided probability threshold (Monte Carlo).
+        simulated_statistics (np.ndarray, optional): Successful simulated
+            fit statistics.
+        n_simulations (int, optional): Number of requested realizations.
+        n_exceeding (int, optional): Number exceeding or equaling the observed
+            statistic.
+        successful_fits (int, optional): Number of successful refits.
+        failed_fits (int, optional): Number of failed refits.
+        failures (list of dict, optional): Simulation failure diagnostics.
+        optimizer (str, optional): Simulation refit optimizer.
+        runtime_seconds (float): Diagnostic runtime in seconds.
+        workers (int, optional): Monte Carlo worker count.
+        seed (int, optional): Monte Carlo random seed.
+
+    Note:
+        Inapplicable or unavailable diagnostic fields are None. A passing
+        goodness-of-fit diagnostic is not sufficient to establish model
+        adequacy or optimizer convergence.
+    """
 
     method: str
     model_name: str
@@ -157,7 +199,15 @@ def _prepare_fit_products(
     burst_dir,
     fit_result,
 ):
-    """Reconstruct the detector products used by one spectral fit."""
+    """Reconstruct GDT detector products for a completed fit's diagnostics.
+
+    Uses the current session's detector order, time interval, selected energy
+    channels and fitted detector backgrounds. Rebuilds the PHA/response
+    products via the mission adapter; it does not refit the background or the
+    observed spectrum. The returned mapping contains PHA and response lists,
+    background rates and integrated spectra, exposures, channel masks, and
+    trigger-relative source interval. The session must match the original fit.
+    """
 
     burst_dir = Path(
         burst_dir
@@ -368,7 +418,15 @@ def _run_kaastra(
     model_name,
     products,
 ):
-    """Evaluate the Kaastra goodness of fit for one spectral model."""
+    """Evaluate conditional Kaastra moments for one completed P-stat fit.
+
+    GDT supplies response-folded source counts. Add fitted background rates
+    integrated over the PHA time interval and scaled by PHA exposure, using
+    only the fitted channel mask. Sum the Poisson channel moments and scale
+    from Cash to P-stat units. Normal-tail probabilities use the resulting
+    standardized difference between observed and expected P-stat. This
+    calculation holds the fitted model and background predictions fixed.
+    """
 
     start_time = perf_counter()
 
@@ -1180,7 +1238,15 @@ def _run_monte_carlo(
     seed,
     progress,
 ):
-    """Run the refitted Monte Carlo goodness-of-fit calculation."""
+    """Run a parametric-bootstrap GOF diagnostic with GDT spectral refits.
+
+    Use the original detector products and fitted model parameters to simulate
+    realizations, then refit each using Nelder-Mead. PG-stat additionally uses
+    profiled background spectra and Gaussian background realizations. Compute
+    finite-sample tail probabilities with a plus-one correction only if all
+    requested refits succeed. Record failed fits instead of discarding them
+    and reporting a p-value from a truncated sample.
+    """
 
     global _WORKER_DETECTORS
     global _WORKER_RSP_LIST
@@ -1528,43 +1594,36 @@ def run(
 ):
     """Evaluate the goodness of fit of one completed spectral fit.
 
-    Parameters
-    ----------
-    session : dict
-        Active MURAL analysis session containing ``prep``, ``bb_result``,
-        and ``bkgd_fit``.
+    Args:
+        session (dict): Analysis state containing ``prep``, ``bb_result``,
+            and ``bkgd_fit`` corresponding to the original fit.
+        burst_dir (str or :class:`~pathlib.Path`): Original burst data directory.
+        fit_result (:class:`~mural.spectral_fitting.SpectralFitResult`):
+            Individual completed P-stat or PG-stat fit.
+        model_name (str): Model name matching the supplied fit result.
+        method (str, optional): ``"auto"`` (default), ``"kaastra"``, or
+            ``"monte_carlo"``. Auto uses Kaastra for P-stat and Monte Carlo
+            for PG-stat.
+        n_sims (int, optional): Number of Monte Carlo realizations. Default
+            is 1000.
+        workers (int, optional): Number of Monte Carlo workers. Default is 4.
+        seed (int, optional): Base simulation random seed. Default is 12345.
+        progress (bool, optional): If True, report simulation progress.
+            Default is True.
 
-    burst_dir : str or pathlib.Path
-        Burst data directory used by the spectral fit.
+    Returns:
+        (:class:`~mural.spectral_gof.SpectralGOFResult`): Goodness-of-fit
+            statistics and diagnostics.
 
-    fit_result
-        Individual ``SpectralFitResult`` returned by
-        ``spectral_fitting.run()``.
+    Raises:
+        ValueError: If the fit is incomplete, the model does not match, or
+            the statistic or diagnostic method is unsupported.
 
-    model_name : str
-        MURAL spectral model name corresponding to ``fit_result``.
-
-    method : {"auto", "kaastra", "monte_carlo"}, optional
-        Goodness-of-fit method. ``"auto"`` is the default:
-        P-stat uses Kaastra and PG-stat uses Monte Carlo.
-
-    n_sims : int, optional
-        Number of Monte Carlo realizations.  Used only when
-        ``method="monte_carlo"``.
-
-    workers : int, optional
-        Number of Monte Carlo worker processes.
-
-    seed : int, optional
-        Base random seed for Monte Carlo simulations.
-
-    progress : bool, optional
-        Print Monte Carlo progress.
-
-    Returns
-    -------
-    SpectralGOFResult
-        Completed goodness-of-fit result.
+    Note:
+        The original detector and background products are required; a saved
+        fitter alone is insufficient. Monte Carlo p-values are None if any
+        simulation or refit fails. This diagnostic does not change the
+        selected spectral model or optimizer.
     """
 
     if fit_result is None:

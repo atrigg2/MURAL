@@ -32,13 +32,14 @@ def build_detector_specs(
             products keyed by detector name.
         detector_order (Iterable[str]): Detector identifiers in the order they
             should be used by downstream analyses.
-        nai_energy_range (tuple[float, float]): Analysis range applied to GBM
-            NaI detectors.
-        bgo_energy_range (tuple[float, float]): Analysis range applied to GBM
-            BGO detectors.
+        nai_energy_range (tuple[float, float], optional): NaI energy range
+            in keV. Default is (8.0, 900.0).
+        bgo_energy_range (tuple[float, float], optional): BGO energy range
+            in keV. Default is (200.0, 40000.0).
 
     Returns:
-        list[DetectorSpec]: Ordered generic detector specifications.
+        (list): Ordered :class:`~mural.detectors.DetectorSpec` objects.
+            Only NaI detectors are enabled for timing.
 
     Raises:
         ValueError: If the detector order contains a duplicate or an unknown
@@ -90,19 +91,52 @@ def build_detector_specs(
 
 
 def open_detector_tte(spec: DetectorSpec):
-    """Open GBM event data; instrument-specific GDT imports stay here."""
+    """Open the event data for a Fermi GBM detector.
+
+    Args:
+        spec (:class:`~mural.detectors.DetectorSpec`): Detector specification.
+
+    Returns:
+        (:class:`~gdt.missions.fermi.gbm.tte.GbmTte`): Opened TTE data.
+
+    Raises:
+        ValueError: If the specification is not for Fermi GBM.
+    """
     if (spec.mission, spec.instrument) != ("fermi", "gbm"):
         raise ValueError(f"Not a Fermi GBM detector: {spec.mission}/{spec.instrument}")
     return GbmTte.open(str(spec.tte_path))
 
 
 def merge_detector_sources(source_ttes):
-    """Preserve the validated GBM cross-detector event merge."""
+    """Merge selected detector source event lists using GDT.
+
+    Args:
+        source_ttes (list): Source-window GbmTte objects.
+
+    Returns:
+        (:class:`~gdt.missions.fermi.gbm.tte.GbmTte`): Merged event data.
+
+    Note:
+        GDT is called with ``force_unique=True``. The merged product is not
+        a substitute for detector-resolved exposure calculations.
+    """
     return GbmTte.merge(source_ttes, force_unique=True)
 
 
 def event_time_from_met(burst_dir, event_met):
-    """Return trigger-relative Fermi event time, verifying TTE coverage."""
+    """Convert Fermi MET to trigger-relative time, verifying TTE coverage.
+
+    Args:
+        burst_dir (str or pathlib.Path): Burst-data directory.
+        event_met (float): Fermi mission elapsed time in seconds.
+
+    Returns:
+        (float): Event time in seconds relative to the trigger of a covering
+            detector TTE file.
+
+    Raises:
+        ValueError: If no inventoried TTE file covers the event time.
+    """
     burst_dir = Path(burst_dir)
     event_met = float(event_met)
     inventory = inventory_detectors(burst_dir)
@@ -129,7 +163,20 @@ def event_time_from_met(burst_dir, event_met):
 
 
 def open_spectral_collections(specs):
-    """Open selected GBM TTE and response products in the supplied order."""
+    """Open selected GBM TTE and response files in detector order.
+
+    Args:
+        specs (iterable): Detector specifications in the required order.
+
+    Returns:
+        (tuple): Detector names, GDT TTE collection, and GDT response
+            collection, in that order.
+
+    Raises:
+        RuntimeError: If no detectors are selected or a response is missing.
+        ValueError: If detectors are duplicated, incompatible, or a response
+            type is unsupported.
+    """
     from gdt.missions.fermi.gbm.collection import GbmDetectorCollection
     from gdt.missions.fermi.gbm.response import GbmRsp, GbmRsp2
 
@@ -163,10 +210,31 @@ def open_spectral_collections(specs):
 
 def build_spectral_fit_products(specs, ttes, responses, *, src_range,
                                 background_range, event_t0, bin_rate):
-    """Return GBM PHA/DRM lists using each detector's own energy range.
+    """Prepare PHA spectra and detector response matrices using GDT.
 
-    One-detector GDT collections preserve GDT's validated ``to_pha`` behavior
-    while making the selected DetectorSpec.energy_range authoritative.
+    Args:
+        specs (iterable): Ordered detector specifications.
+        ttes (iterable): Opened TTE objects in detector order.
+        responses (iterable): Opened response objects in detector order.
+        src_range (tuple[float, float]): Spectral integration interval in seconds
+            relative to the instrument trigger.
+        background_range (tuple[float, float]): Outer preprocessing interval in
+            seconds relative to the analysis event.
+        event_t0 (float): Event time in seconds relative to the trigger.
+        bin_rate (float): Time-bin width in seconds.
+
+    Returns:
+        (tuple[list, list]): GDT PHA spectra and response objects in detector
+            order.
+
+    Raises:
+        ValueError: If detector and input collection lengths differ.
+        RuntimeError: If a detector does not produce exactly one PHA.
+
+    Note:
+        Each detector uses its own energy range. For time-dependent RSP2
+        responses, the response is extracted at event_t0. Responses are
+        consumed as supplied; MURAL does not generate them.
     """
     from gdt.core.binning.unbinned import bin_by_time
     from gdt.missions.fermi.gbm.collection import GbmDetectorCollection
@@ -205,6 +273,13 @@ def nearby_local_trigger_directories(archive_root, event_met):
     is safely covered by searching the preceding and following UTC dates.
     Filename proximity is *only* a discovery filter: each match must still
     pass ``event_time_from_met`` against actual TTE coverage.
+
+    Args:
+        archive_root (str or pathlib.Path): Root of the GBM trigger archive.
+        event_met (float): Fermi mission elapsed time in seconds.
+
+    Yields:
+        (pathlib.Path): Candidate paths for the estimated date and adjacent days.
     """
     from datetime import datetime, timedelta, timezone
 

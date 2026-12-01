@@ -3,10 +3,14 @@
 This module evaluates polynomial background models for NaI and optional BGO
 data, selects the preferred order with sequential F-tests, integrates the
 chosen model over configured energy ranges, and persists reproducible fit
-settings and diagnostics.
+settings and diagnostics. Explicit protected intervals and adaptive limits on
+candidate polynomial orders are opt-in. The default path uses BB-derived
+exclusion and may reuse saved polynomial orders. GDT performs the fitting;
+MURAL manages detector grouping, order selection and provenance.
 """
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -61,8 +65,11 @@ class BackgroundFitSummary:
         chosen_background (BackgroundRates | None): Interpolated background
             model for the selected order when a single detector-group model
             exists.
-        integrated_background: Energy-selected background product used by
+        integrated_background (:class:`~gdt.core.background.primitives.BackgroundChannelRates`):
+            Energy-selected background product used by
             downstream timing and light-curve analyses.
+        adaptive_order (dict, optional): Per-group usable-bin counts, requested and eligible
+            orders, and selection diagnostics when adaptive selection is enabled.
     """
 
     best_order: int
@@ -70,6 +77,7 @@ class BackgroundFitSummary:
     tested_orders: Dict[int, PolyFitResult]
     chosen_background: Optional[BackgroundRates]
     integrated_background: Any
+    adaptive_order: Optional[dict] = None
 
 
 @dataclass
@@ -83,12 +91,17 @@ class BackgroundFitResult:
         detector_backgrounds (dict[str, BackgroundRates]): Selected
             background model for each individual detector, keyed by detector
             name.
+        fit_settings (dict, optional): Actual fitting intervals and settings, including optional
+            explicit-window and adaptive-order provenance; may be None for
+            the separate catalog pilot result.
     """
 
     groups: Dict[str, BackgroundFitSummary]
     detector_backgrounds: Dict[str, BackgroundRates] = field(
         default_factory=dict
     )
+    # Actual in-memory fit provenance, not reconstructed from BB boundaries.
+    fit_settings: Optional[dict] = None
 
     @property
     def nai(self):
@@ -268,6 +281,9 @@ def _fit_background_group(
     bin_rate,
     orders,
     alpha,
+    *,
+    fit_ranges=None,
+    min_bins_per_coefficient=None,
 ):
     """Fit one detector background group using shared polynomial-order selection.
 
@@ -283,6 +299,9 @@ def _fit_background_group(
         bin_rate (float): Background PHAII bin width in seconds.
         orders (list[int]): Polynomial orders to test.
         alpha (float): Sequential F-test significance threshold.
+        fit_ranges: Optional protected intervals in trigger-relative seconds.
+            Only complete PHAII bins inside each interval are used.
+        min_bins_per_coefficient: Optional adaptive full-bin candidate cap.
 
     Returns:
         tuple:
@@ -299,7 +318,11 @@ def _fit_background_group(
             f"No detectors are available for background group '{group_name}'."
         )
 
-    saved_order = _saved_order_for_background_fit(cfg, group_name)
+    # An external window can differ from the previously fitted window.
+    # Re-evaluate the supplied orders instead of reusing a stale YAML order.
+    saved_order = (None if (fit_ranges is not None or
+                            min_bins_per_coefficient is not None) else
+                   _saved_order_for_background_fit(cfg, group_name))
 
     if saved_order is not None:
         print(
@@ -320,6 +343,8 @@ def _fit_background_group(
     phaiis = []
     fitters = []
     fit_range = None
+    usable_bins = {}
+    adaptive_order = None
 
     for detector in detectors:
         if detector.spec.background_group != group_name:
@@ -336,17 +361,30 @@ def _fit_background_group(
             time_ref=0.0,
         )
 
-        detector_range = _build_source_exclusion_range(
-            phaii,
-            src_start,
-            src_stop,
-        )
+        if fit_ranges is None:
+            detector_range = _build_source_exclusion_range(
+                phaii, src_start, src_stop,
+            )
+        else:
+            detector_range = fit_ranges
+
+        if min_bins_per_coefficient is not None:
+            # Use actual full-width, positive-exposure GDT bins; never extend
+            # the protected windows. A missing interval or internal gap fails.
+            detector_range, counts = _adaptive_full_bin_ranges(
+                phaii, detector_range, bin_rate,
+            )
+            usable_bins[detector_name] = counts
+        elif fit_ranges is not None:
+            detector_range = _full_bin_fit_ranges(phaii, fit_ranges)
 
         if fit_range is None:
             fit_range = detector_range
         elif not np.allclose(
             np.asarray(detector_range, dtype=float),
             np.asarray(fit_range, dtype=float),
+            **({"rtol": 0.0, "atol": 1e-9} if (fit_ranges is not None or
+               min_bins_per_coefficient is not None) else {}),
         ):
             raise RuntimeError(
                 f"Detectors in background group '{group_name}' do not share "
@@ -362,6 +400,14 @@ def _fit_background_group(
         )
         phaiis.append(phaii)
         detector_names.append(detector_name)
+
+    if min_bins_per_coefficient is not None:
+        group_orders, adaptive_order = _adaptive_order_candidates(
+            group_orders, usable_bins, min_bins_per_coefficient, group_name,
+        )
+        print(f"{group_name.upper()} adaptive background: "
+              f"{adaptive_order['minimum_usable_bins']} usable full bins; "
+              f"candidates {group_orders}")
 
     fit_results = {}
     ftest = []
@@ -505,6 +551,13 @@ def _fit_background_group(
         integrated_background=integrated_background,
     )
 
+    if adaptive_order is not None:
+        adaptive_order.update({
+            "tested_orders": sorted(fit_results),
+            "selected_order": int(best_order),
+        })
+        summary.adaptive_order = adaptive_order
+
     return summary, detector_backgrounds, fit_range
 
 
@@ -529,6 +582,132 @@ def _build_source_exclusion_range(
     t0 = float(phaii.data.tstart[0])
     t1 = float(phaii.data.tstop[-1])
     return [(t0, src_start), (src_stop, t1)]
+
+
+def _full_bin_fit_ranges(phaii, ranges, *, eligible=None):
+    """Restrict protected intervals to actual, contiguous complete GDT bins.
+
+    Do not round outward across a catalog exclusion or invent a time grid.
+    A nanosecond tolerance accommodates floating-point bin-edge arithmetic.
+    GDT still performs the actual time selection and polynomial fit.
+    """
+    lo = np.asarray(phaii.data.tstart, dtype=float)
+    hi = np.asarray(phaii.data.tstop, dtype=float)
+    if (lo.ndim != 1 or hi.shape != lo.shape or not lo.size or
+            not np.all(np.isfinite(lo)) or not np.all(np.isfinite(hi)) or
+            np.any(hi <= lo) or np.any(np.diff(lo) <= 0)):
+        raise ValueError("Invalid GDT background time grid")
+    result = []
+    for start, stop in ranges:
+        mask = (lo >= start - 1e-9) & (hi <= stop + 1e-9)
+        if eligible is not None:
+            mask &= eligible
+        inside = np.flatnonzero(mask)
+        if not inside.size:
+            raise ValueError(f"No complete background bins in protected interval {(start, stop)}")
+        if (np.any(np.diff(inside) != 1) or
+                not np.allclose(hi[inside[:-1]], lo[inside[1:]], rtol=0, atol=1e-9)):
+            raise ValueError(f"Noncontiguous background bins in protected interval {(start, stop)}")
+        result.append((float(lo[inside[0]]), float(hi[inside[-1]])))
+    return result
+
+
+def _adaptive_full_bin_ranges(phaii, ranges, bin_rate):
+    """Select complete, positive-exposure bins from the GDT time grid.
+
+    Args:
+        phaii (:class:`~gdt.core.phaii.Phaii`): Binned detector data.
+        ranges (list of (float, float)): Protected trigger-relative intervals
+            in seconds.
+        bin_rate (float): Required full bin width in seconds.
+
+    Returns:
+        (tuple): Actual fitting intervals and usable bin counts per interval.
+
+    Raises:
+        ValueError: If the time grid or exposure is invalid, or an interval
+            lacks contiguous usable bins.
+    """
+    ranges = validate_ranges(ranges)
+    lo = np.asarray(phaii.data.tstart, dtype=float)
+    hi = np.asarray(phaii.data.tstop, dtype=float)
+    exposure = np.asarray(phaii.data.exposure, dtype=float)
+    if exposure.shape != lo.shape or hi.shape != lo.shape:
+        raise ValueError("Invalid GDT background exposure or time grid")
+    eligible = (np.isclose(hi - lo, bin_rate, rtol=0, atol=1e-9) &
+                np.isfinite(exposure) & (exposure > 0))
+    actual = _full_bin_fit_ranges(phaii, ranges, eligible=eligible)
+    counts = [int(np.count_nonzero(eligible & (lo >= start - 1e-9) &
+                                  (hi <= stop + 1e-9)))
+              for start, stop in actual]
+    return actual, counts
+
+
+def _adaptive_order_candidates(orders, usable_bins, minimum, group_name):
+    """Limit orders using the smallest usable bin count in a group.
+
+    Args:
+        orders (list of int): Requested polynomial orders.
+        usable_bins (dict): Usable bin counts per interval, keyed by detector.
+        minimum (int): Minimum number of bins per polynomial coefficient.
+        group_name (str): Background group identifier for diagnostics.
+
+    Returns:
+        (tuple): Eligible orders and adaptive-selection metadata.
+
+    Raises:
+        ValueError: If no requested order satisfies the bin-count requirement.
+    """
+    n = min(sum(counts) for counts in usable_bins.values())
+    cap = n // minimum - 1
+    candidates = [int(order) for order in orders if order <= cap]
+    if not candidates:
+        raise ValueError(
+            f"Insufficient usable full background bins for requested "
+            f"polynomial orders in {group_name}: {n} bins, "
+            f"{minimum} bins per coefficient, requested {orders}"
+        )
+    return candidates, {
+        "revision": "adaptive_background_order_20261124",
+        "min_bins_per_coefficient": int(minimum),
+        "usable_bins_by_detector_and_interval": usable_bins,
+        "minimum_usable_bins": int(n),
+        "maximum_order_by_exposure": int(cap),
+        "requested_orders": [int(order) for order in orders],
+        "candidate_orders": candidates,
+        "reduction_reason": ("insufficient_full_bins_for_higher_orders"
+                             if candidates != list(orders) else None),
+    }
+
+
+def validate_ranges(ranges):
+    """Return strictly ordered, nonoverlapping finite intervals; reject bad plans."""
+    if not isinstance(ranges, (list, tuple)) or len(ranges) < 2:
+        raise ValueError("Catalog background needs at least two fitting intervals")
+    cleaned = []
+    for pair in ranges:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("Every background interval must be [start, stop]")
+        start, stop = map(float, pair)
+        if not (isfinite(start) and isfinite(stop) and start < stop):
+            raise ValueError("Background interval endpoints must be finite and increasing")
+        if cleaned and start <= cleaned[-1][1]:
+            raise ValueError("Background intervals must be ordered and disjoint")
+        cleaned.append((start, stop))
+    return cleaned
+
+
+def _validate_explicit_fit_ranges(ranges, prep):
+    """Validate protected intervals against the configured background window."""
+    ranges = validate_ranges(ranges)
+    origin = float(prep.event_t0)
+    outer_lo = origin + float(prep.config.bkg_t0)
+    outer_hi = origin + float(prep.config.bkg_t1)
+    if not np.isfinite([outer_lo, outer_hi]).all() or outer_lo >= outer_hi:
+        raise ValueError("Invalid configured background window")
+    if ranges[0][0] < outer_lo - 1e-9 or ranges[-1][1] > outer_hi + 1e-9:
+        raise ValueError("Explicit fit ranges must lie within the prepared background window")
+    return ranges
 
 
 def _ranges_to_yaml(time_ranges):
@@ -615,6 +794,20 @@ def _background_summary_to_yaml(summary):
     }
 
 
+def _background_fit_settings(alpha, orders, bin_rate, group_fit_ranges):
+    """Record actual fit ranges at full precision for later spectral recovery."""
+    return {
+        "alpha": float(alpha),
+        "requested_orders": [int(order) for order in orders],
+        "bin_rate": float(bin_rate),
+        "fit_time_ranges": {
+            group: [[float(lo), float(hi)] for lo, hi in ranges]
+            if ranges is not None else None
+            for group, ranges in group_fit_ranges.items()
+        },
+    }
+
+
 def _save_background_fit_defaults(
     session,
     result,
@@ -622,6 +815,8 @@ def _save_background_fit_defaults(
     orders,
     bin_rate,
     group_fit_ranges,
+    *,
+    requested_fit_ranges=None,
 ):
 
     """Persist background-fit settings and diagnostics for one burst.
@@ -635,11 +830,35 @@ def _save_background_fit_defaults(
         bin_rate (float): Background PHAII bin width in seconds.
         group_fit_ranges (dict[str, list[tuple[float, float]]]): Background-fit
             intervals keyed by detector background group.
+        requested_fit_ranges: Optional caller-supplied trigger-relative intervals,
+            distinct from the actual complete-bin fitting intervals.
     """
 
     prep = session["prep"]
     cfg = prep.config
 
+    result.fit_settings = _background_fit_settings(
+        alpha, orders, bin_rate, group_fit_ranges
+    )
+    if requested_fit_ranges is not None:
+        result.fit_settings.update({
+            "strategy": "explicit_fit_ranges",
+            "time_reference": "trigger_relative_seconds",
+            "event_t0": float(prep.event_t0),
+            "window_time_reference": "analysis_event_relative_seconds",
+            "requested_fit_ranges": [list(pair) for pair in requested_fit_ranges],
+        })
+    adaptive = {name: summary.adaptive_order
+                for name, summary in result.groups.items()
+                if getattr(summary, "adaptive_order", None) is not None}
+    if adaptive:
+        result.fit_settings.update({
+            "strategy": ("explicit_fit_ranges" if requested_fit_ranges is not None
+                         else "adaptive_bb_exclusion"),
+            "time_reference": "trigger_relative_seconds",
+            "event_t0": float(prep.event_t0),
+            "adaptive_order_by_group": adaptive,
+        })
     defaults = load_burst_defaults(cfg.burst_dir)
 
     if defaults is None:
@@ -667,6 +886,8 @@ def _save_background_fit_defaults(
         },
     }
 
+    if requested_fit_ranges is not None or adaptive:
+        defaults["background_fit"].update(result.fit_settings)
     save_burst_defaults(cfg.burst_dir, defaults)
     print(f"Saved burst defaults: {burst_defaults_config_path(cfg.burst_dir)}")
 
@@ -694,6 +915,9 @@ def _saved_order_for_background_fit(cfg, detector_key):
 
     if not isinstance(background_fit, dict):
         return None
+    if (background_fit.get("strategy") in ("explicit_fit_ranges", "adaptive_bb_exclusion")
+            or background_fit.get("adaptive_order_by_group")):
+        return None  # do not reuse an opt-in window/exposure policy in default analyses
 
     detector_fit = None
 
@@ -722,25 +946,54 @@ def run(
     session,
     alpha: float = 0.05,
     orders: Optional[List[int]] = None,
+    *,
+    fit_ranges=None,
+    min_bins_per_coefficient: Optional[int] = None,
 ) -> BackgroundFitResult:
 
-    """Fit NaI and optional BGO backgrounds for one burst.
+    """Fit detector-group polynomial backgrounds using GDT.
 
     Args:
-        session (dict): Shared analysis state containing preprocessing and
-            Bayesian-Blocks results.
-        alpha (float): Significance threshold for sequential polynomial-order
-            F-tests.
-        orders (list[int] | None): Polynomial orders to test. Defaults to
-            orders zero through four.
+        session (dict): Analysis state containing ``prep`` and ``bb_result``.
+        alpha (float, optional): Significance level for the sequential F-tests.
+            Default is 0.05.
+        orders (list of int, optional): Candidate polynomial orders. Default
+            is None (orders 0 through 4). The default fitting path may
+            reuse a saved order instead. Supply a single order with explicit
+            intervals to request a fixed-order fit.
+        fit_ranges (list of (float, float), optional): Two or more ordered,
+            disjoint background intervals in seconds relative to the instrument
+            trigger. Intervals must lie within the prepared background window.
+            Default is None, which uses the interior Bayesian-Block interval
+            with 0.5 s of padding on each side as the exclusion interval.
+        min_bins_per_coefficient (int, optional): Minimum number of full-width,
+            positive-exposure bins per polynomial coefficient. Default is None
+            (disabled). A value of 10 reproduces the catalog recovery policy.
 
     Returns:
-        BackgroundFitResult: Selected NaI and optional BGO background models
-            with fit diagnostics.
+        (:class:`~mural.bkgd_fit.BackgroundFitResult`): Detector backgrounds,
+            group-level fit statistics, and fitting provenance.
 
     Raises:
-        ValueError: If preprocessing or Bayesian-Blocks results are missing, or
-            if Bayesian Blocks do not define a usable burst interval.
+        ValueError: If session products, intervals, or adaptive options are
+            invalid, or the adaptive policy leaves no eligible candidate.
+        RuntimeError: If no prepared detectors are available or background
+            fitting fails.
+
+    Note:
+        The background bin width is the larger of 0.256 s and BB dt. Explicit
+        intervals use complete GDT bins; the caller is responsible for choosing
+        burst-free intervals. With adaptive selection, the smallest usable
+        bin count across detectors in a group limits the polynomial order to
+        floor(count / min_bins_per_coefficient) - 1. Each requested interval
+        must contain usable contiguous bins. The sequential F-test selects
+        the final order from the eligible candidates. Neither option expands
+        fitting intervals or reuses cached polynomial orders.
+
+        Per-detector backgrounds retain all native energy channels. Only
+        the separate integrated background is energy-selected. Reuse these
+        products for subsequent duration and spectral analyses. These options
+        are available through the Python API, not the interactive menu.
     """
 
     prep = session["prep"]
@@ -753,22 +1006,36 @@ def run(
 
     cfg = prep.config
     orders = [0, 1, 2, 3, 4] if orders is None else list(orders)
+    if min_bins_per_coefficient is not None:
+        if (isinstance(min_bins_per_coefficient, (bool, np.bool_)) or
+                not isinstance(min_bins_per_coefficient, (int, np.integer)) or
+                min_bins_per_coefficient < 1):
+            raise ValueError("min_bins_per_coefficient must be a positive integer or None")
+        if (not orders or any(isinstance(order, (bool, np.bool_)) or
+                not isinstance(order, (int, np.integer)) or order < 0
+                for order in orders) or len(set(orders)) != len(orders)):
+            raise ValueError("Adaptive background requires distinct nonnegative integer orders")
+        min_bins_per_coefficient = int(min_bins_per_coefficient)
 
-    bb_edges = blocks.edges
-    if len(bb_edges) < 3:
-        raise ValueError(
-            "Bayesian Blocks must provide at least 3 edges to "
-            "define a burst interval."
-        )
-
-    # Treat the first and last Bayesian Blocks as background-dominated
-    # regions and pad the interior burst interval by 0.5 s.
-    src_start = bb_edges[1] - 0.5
-    src_stop = bb_edges[-2] + 0.5
+    if fit_ranges is None:
+        bb_edges = blocks.edges
+        if len(bb_edges) < 3:
+            raise ValueError(
+                "Bayesian Blocks must provide at least 3 edges to "
+                "define a burst interval."
+            )
+        # Preserve the default first/last-block exclusion and 0.5-s padding.
+        src_start = bb_edges[1] - 0.5
+        src_stop = bb_edges[-2] + 0.5
+    else:
+        fit_ranges = _validate_explicit_fit_ranges(fit_ranges, prep)
+        src_start = src_stop = None  # explicit ranges replace the BB exclusion
 
     # Never use background bins finer than 0.256 s.
     bin_rate = max(0.256, float(blocks.dt))
 
+    # Retain full detector energy channels for GDT PHA/DRM fitting.
+    # Only the separate integrated background uses the timing energy selection.
     # Group prepared detectors by their mission-independent background group.
     # Detectors in the same group share polynomial-order selection while each
     # detector retains its own fitted background model.
@@ -801,6 +1068,9 @@ def run(
             bin_rate,
             orders,
             alpha,
+            **({"fit_ranges": fit_ranges} if fit_ranges is not None else {}),
+            **({"min_bins_per_coefficient": min_bins_per_coefficient}
+               if min_bins_per_coefficient is not None else {}),
         )
 
         groups[group_name] = group_summary
@@ -810,6 +1080,9 @@ def run(
     result = BackgroundFitResult(
         groups=groups,
         detector_backgrounds=detector_backgrounds,
+        fit_settings=_background_fit_settings(
+            alpha, orders, bin_rate, group_fit_ranges
+        ),
     )
 
     # Preserve the existing background-fit YAML behavior while the
@@ -824,7 +1097,7 @@ def run(
         for saved_order in saved_orders.values()
     )
 
-    if used_saved_orders:
+    if used_saved_orders and fit_ranges is None and min_bins_per_coefficient is None:
         print("Keeping existing background_fit YAML diagnostics.")
     else:
         _save_background_fit_defaults(
@@ -834,5 +1107,6 @@ def run(
             orders,
             bin_rate,
             group_fit_ranges,
+            **({"requested_fit_ranges": fit_ranges} if fit_ranges is not None else {}),
         )
     return result

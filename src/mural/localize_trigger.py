@@ -54,7 +54,7 @@ def _load_trigdat(trigger_directory):
             more TRIGDAT files.
 
     Returns:
-        gdt.missions.fermi.gbm.trigdat.Trigdat: Opened TRIGDAT data object.
+        (:class:`~gdt.missions.fermi.gbm.trigdat.Trigdat`): Opened TRIGDAT data object.
 
     Raises:
         FileNotFoundError: If no matching TRIGDAT file is present.
@@ -108,8 +108,8 @@ def _fix_intervals_for_lc(lc, intervals, bin_sec):
     """Clip background intervals to the available light-curve range.
 
     Args:
-        lc: Light curve providing low and high time-bin edges.
-        intervals: Background intervals given as ``(start, stop)`` pairs in
+        lc (object): Light curve providing low and high time-bin edges.
+        intervals (iterable): Background intervals given as ``(start, stop)`` pairs in
             seconds.
         bin_sec (float): Minimum allowed interval width in seconds.
 
@@ -149,10 +149,10 @@ def _ensure_finite(mrates, brates, eps=1e-6):
     """Sanitize measured and background rates before DoL localization.
 
     Args:
-        mrates: Measured detector rates.
-        brates: Estimated background detector rates.
-        eps (float): Positive floor applied to invalid or non-positive
-            background rates.
+        mrates (numpy.ndarray): Measured detector rates.
+        brates (numpy.ndarray): Estimated background detector rates.
+        eps (float, optional): Positive floor applied to invalid or non-positive
+            background rates. Default is 1e-6.
 
     Returns:
         tuple[numpy.ndarray, numpy.ndarray]: Finite, non-negative measured
@@ -179,16 +179,18 @@ def _compute_rates(par_in, trigdat):
     Args:
         par_in (dict): Localization settings containing source intervals,
             background intervals, timescale in seconds, and polynomial order.
-        trigdat: Opened GDT TRIGDAT data object.
+        trigdat (:class:`~gdt.missions.fermi.gbm.trigdat.Trigdat`): Opened
+            TRIGDAT data.
 
     Returns:
         tuple[numpy.ndarray, numpy.ndarray]: Sanitized measured and background
             rate arrays ordered according to ``DET_IDS``.
 
-    Notes:
-        A single background interval forces a zeroth-order background model.
-        Multiple intervals are merged and fit with a polynomial before the
-        background is integrated over the source intervals.
+    Note:
+        One valid background interval uses its measured spectrum directly.
+        Multiple intervals are merged and fit with a GDT polynomial, then
+        integrated over the source intervals. A single requested interval
+        sets the effective polynomial order to zero.
     """
 
     timescale = par_in['timescale'] * 1000.0
@@ -196,8 +198,8 @@ def _compute_rates(par_in, trigdat):
     polynomial_order = par_in['poly_order']
     bin_sec = timescale / 1000.0
 
-    # A single background interval cannot constrain a time-dependent trend,
-    # so use a constant background model rather than a higher-order polynomial.
+    # Use order zero for one requested background interval, following the
+    # existing localization policy. A single valid interval uses its spectrum.
     if len(background_intervals) == 1:
         polynomial_order = 0
         par_in['poly_order'] = 0
@@ -288,14 +290,14 @@ def _get_spacecraft_info(trigdat, event_t0=0.0):
     """Retrieve spacecraft position and attitude at an event time.
 
     Args:
-        trigdat: Opened GDT TRIGDAT data object.
-        event_t0 (float): Event time in seconds relative to the GBM trigger.
-            The default of 0.0 preserves normal triggered-event behavior.
+        trigdat (:class:`~gdt.missions.fermi.gbm.trigdat.Trigdat`): Opened
+            TRIGDAT data.
+        event_t0 (float, optional): Event time in seconds relative to the GBM
+            trigger. Default is 0.0.
 
     Returns:
         tuple: Spacecraft position in kilometers, quaternion components,
             spacecraft frame, and absolute event time.
-
     """
 
     event_met = float(trigdat.trigtime) + float(event_t0)
@@ -327,14 +329,16 @@ def _propose_background_intervals_from_bb(
     """Propose nearby quiet background intervals from Bayesian Blocks.
 
     Args:
-        bb_edges: Bayesian-Block edges in seconds.
-        block_scores: Representative rate for each Bayesian Block.
+        bb_edges (numpy.ndarray): Bayesian-Block edges in seconds.
+        block_scores (numpy.ndarray): Representative rate for each Bayesian Block.
         peak_block_idx (int): Index of the block selected as the source.
         source_interval (tuple[float, float]): Source start and stop times in
             seconds.
         timescale (float): TRIGDAT bin width in seconds.
-        min_duration (float): Minimum accepted background duration in seconds.
-        max_duration (float): Maximum returned background duration in seconds.
+        min_duration (float, optional): Minimum background duration in
+            seconds. Default is 5.0.
+        max_duration (float, optional): Maximum background duration in
+            seconds. Default is 20.0.
 
     Returns:
         dict: Proposed pre- and post-source intervals together with the
@@ -455,15 +459,19 @@ def _derive_source_intervals_from_trigdat_bb(
     """Derive preliminary source and background intervals from TRIGDAT data.
 
     Args:
-        trigdat: Opened GDT TRIGDAT data object.
-        timescale (float): Light-curve bin width in seconds.
-        channels_selection (str): Energy-channel preset, either ``"standard"``
-            or ``"low"``.
-        p0 (float): False-alarm probability used by Bayesian Blocks.
-        source_interval (tuple[float, float] | None): Optional fixed source
+        trigdat (:class:`~gdt.missions.fermi.gbm.trigdat.Trigdat`): Opened
+            TRIGDAT data.
+        timescale (float, optional): Light-curve bin width in seconds.
+            Default is 0.064.
+        channels_selection (str, optional): Energy-channel preset, either
+            ``"standard"`` or ``"low"``. Default is ``standard``.
+        p0 (float, optional): False-alarm probability used by Bayesian Blocks.
+            Default is 0.05.
+        source_interval (tuple[float, float], optional): Fixed source
             interval in seconds relative to trigger time. When provided,
             Bayesian Blocks are used only to select suitable background around
             this interval; the source interval itself is not changed.
+            Default is None.
 
     Returns:
         tuple[list[tuple[float, float]], list[tuple[float, float]]]:
@@ -474,7 +482,7 @@ def _derive_source_intervals_from_trigdat_bb(
         ValueError: If ``channels_selection`` is unsupported.
         RuntimeError: If too few valid bins are available for Bayesian Blocks.
 
-    Notes:
+    Note:
         This preliminary TRIGDAT-based interval selection is separate from the
         later TTE-based Bayesian-Blocks analysis used by the main pipeline.
     """
@@ -689,16 +697,17 @@ def _run_dol_localization(
     Args:
         par_in (dict): Localization settings containing trigger number and
             source/background intervals.
-        crange: Selected TRIGDAT channel-index range.
-        mrates: Measured detector rates.
-        brates: Background detector rates.
-        sc_pos: Spacecraft position in kilometers.
-        sc_quat: Spacecraft attitude quaternion.
-        energies: TRIGDAT energy boundaries in keV.
-        trigdat: Opened GDT TRIGDAT data object.
+        crange (numpy.ndarray): Selected TRIGDAT channel-index range.
+        mrates (numpy.ndarray): Measured detector rates.
+        brates (numpy.ndarray): Background detector rates.
+        sc_pos (numpy.ndarray): Spacecraft position in kilometers.
+        sc_quat (numpy.ndarray): Spacecraft attitude quaternion.
+        energies (numpy.ndarray): TRIGDAT energy boundaries in keV.
+        trigdat (:class:`~gdt.missions.fermi.gbm.trigdat.Trigdat`): Opened
+            TRIGDAT data.
         trigger_directory (str or pathlib.Path): Directory used for DoL output.
-        event_t0 (float): Event time in seconds relative to the GBM trigger.
-            The default of 0.0 preserves normal triggered-event behavior.
+        event_t0 (float, optional): Event time in seconds relative to the GBM
+            trigger. Default is 0.0.
 
     Returns:
         dict: Raw localization output returned by the legacy DoL evaluator.
@@ -756,13 +765,14 @@ def _save_localization_map(
     Args:
         trigger_directory (str or pathlib.Path): Burst-data directory containing
             the generated chi-square grid.
-        trigdat: Opened GDT TRIGDAT data object.
+        trigdat (:class:`~gdt.missions.fermi.gbm.trigdat.Trigdat`): Opened
+            TRIGDAT data.
         trigger_number (str): Nine-digit GBM trigger identifier.
         output (dict): Raw localization output from the legacy DoL evaluator.
-        sc_pos: Spacecraft position in kilometers.
-        sc_quat: Spacecraft attitude quaternion.
-        event_t0 (float): Event time in seconds relative to the GBM trigger.
-            The default of 0.0 preserves normal triggered-event behavior.
+        sc_pos (numpy.ndarray): Spacecraft position in kilometers.
+        sc_quat (numpy.ndarray): Spacecraft attitude quaternion.
+        event_t0 (float, optional): Event time in seconds relative to the GBM
+            trigger. Default is 0.0.
 
     Returns:
         pathlib.Path | None: Saved localization-map path, or ``None`` when no
@@ -901,9 +911,8 @@ def _select_detectors_from_localization(output, nai_max_angle=60.0):
 
     Args:
         output (dict): Raw DoL output containing detector-source angles.
-        nai_max_angle (float): Maximum accepted NaI incidence angle in degrees.
-        event_t0 (float): Event time in seconds relative to the GBM trigger.
-            The default of 0.0 preserves normal triggered-event behavior.
+        nai_max_angle (float, optional): Exclusive NaI incidence-angle limit
+            in degrees. Default is 60.0.
 
     Returns:
         dict: Selected NaI detectors, their source angles, the chosen BGO
@@ -958,9 +967,14 @@ def select_detectors_from_radec(
             containing the TRIGDAT file.
         ra (float): Source right ascension in degrees.
         dec (float): Source declination in degrees.
-        error_radius (float | None): Localization uncertainty radius in degrees.
-        localization_source (str): Description of the coordinate source.
-        nai_max_angle (float): Maximum accepted NaI incidence angle in degrees.
+        error_radius (float, optional): Localization uncertainty radius in
+            degrees. Default is None.
+        localization_source (str, optional): Coordinate-source label. Default
+            is ``catalog``.
+        nai_max_angle (float, optional): NaI incidence-angle limit in degrees.
+            Default is 60.0.
+        event_t0 (float, optional): Event time in seconds relative to the GBM
+            trigger. Default is 0.0.
 
     Returns:
         dict: Localization summary, selected detector metadata, and the
@@ -1049,8 +1063,8 @@ def _intervals_to_yaml(intervals, ndigits=6):
     """Convert time intervals into a YAML-safe list representation.
 
     Args:
-        intervals: Iterable of ``(start, stop)`` pairs in seconds, or ``None``.
-        ndigits (int): Number of decimal places retained for each boundary.
+        intervals (iterable): Iterable of ``(start, stop)`` pairs in seconds, or ``None``.
+        ndigits (int, optional): Decimal places per boundary. Default is 6.
 
     Returns:
         list[list[float]] | None: Rounded interval pairs suitable for YAML
@@ -1071,7 +1085,7 @@ def _yaml_intervals_to_tuples(intervals):
     """Convert persisted interval lists back into numeric tuples.
 
     Args:
-        intervals: YAML-loaded ``[start, stop]`` pairs, or ``None``.
+        intervals (iterable): YAML-loaded ``[start, stop]`` pairs, or ``None``.
 
     Returns:
         list[tuple[float, float]] | None: Time intervals in seconds, or
@@ -1164,8 +1178,8 @@ def _save_localization_timing_config(
     Args:
         trigger_directory (str or pathlib.Path): Burst-data directory associated
             with the timing configuration file.
-        source_intervals: Source intervals in seconds relative to trigger time.
-        background_intervals: Background intervals in seconds relative to
+        source_intervals (iterable): Source intervals in seconds relative to trigger time.
+        background_intervals (iterable): Background intervals in seconds relative to
             trigger time.
         timescale (float): TRIGDAT bin width in seconds.
         poly_order (int): Polynomial background order.
@@ -1225,20 +1239,28 @@ def run(
             TRIGDAT file.
         trigger_number (str): Nine-digit GBM trigger identifier without the
             leading ``"bn"``.
-        source_intervals (list[tuple] | None): Source intervals in seconds
+        source_intervals (list[tuple], optional): Source intervals in seconds
             relative to trigger time.
-        background_intervals (list[tuple] | None): Background intervals in
+        background_intervals (list[tuple], optional): Background intervals in
             seconds relative to trigger time.
-        timescale (float): TRIGDAT bin width in seconds.
-        poly_order (int): Polynomial background order.
-        channels_selection (str): Localization channel preset, either
-            ``"standard"`` or ``"low"``.
-        event_t0 (float): Event time in seconds relative to the GBM trigger.
-            The default of 0.0 preserves normal triggered-event behavior.
+        timescale (float, optional): TRIGDAT bin width in seconds.
+            Default is 1.024.
+        poly_order (int, optional): Polynomial background order. Default is 1.
+        channels_selection (str, optional): Localization channel preset, either
+            ``"standard"`` or ``"low"``. Default is ``standard``.
+        event_t0 (float, optional): Event time in seconds relative to the GBM
+            trigger. Default is 0.0.
 
     Returns:
         dict: Localization summary, selected detectors, map path, raw DoL
             output, and the effective timing and channel settings.
+
+    Note:
+        Missing intervals (default None) are restored from a compatible
+        timing configuration or derived from TRIGDAT Bayesian Blocks.
+        Saved settings can override the timescale and polynomial order.
+        event_t0 sets the spacecraft geometry and does not shift the
+        supplied trigger-relative intervals.
     """
 
     trigger_directory = Path(trigger_directory)

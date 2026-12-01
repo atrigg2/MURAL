@@ -19,9 +19,10 @@ class DetectorSpec:
             file, or ``None`` when no response is available or required.
         energy_range (tuple[float, float]): Analysis energy range in keV.
         background_group (str): Identifier for the group whose detectors share
-            background-model selection and fitting behavior.
+            a common selected polynomial order.
         use_for_timing (bool): Whether this detector contributes to the
-            timing/duration event stream. Assigned by the mission adapter.
+            timing/duration event stream. Assigned by the mission adapter;
+            default is True.
     """
 
     name: str
@@ -43,12 +44,12 @@ class PreparedDetector:
     with analysis-specific binning without reopening the detector file.
 
     Attributes:
-        spec (DetectorSpec): Detector identity, file paths, and settings.
-        tte: Opened detector TTE object.
-        source_tte: Source-window TTE after the configured energy selection.
-        background_tte: Background-window TTE retaining the full detector
+        spec (:class:`DetectorSpec`): Detector identity, file paths, and settings.
+        tte (object): Opened detector TTE object.
+        source_tte (object): Source-window TTE after the configured energy selection.
+        background_tte (object): Background-window TTE retaining the full detector
             energy range for background-model fitting.
-        response: Lazily loaded response object, or ``None`` until required.
+        response (object or None): Optional response object. Default is None.
     """
 
     spec: DetectorSpec

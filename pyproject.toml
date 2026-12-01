@@ -22,3 +22,5 @@ where = ["src"]
 
 [project.scripts]
 mural = "mural.cli:main"
+[tool.setuptools.dynamic]
+version = {attr = "mural.__version__"}

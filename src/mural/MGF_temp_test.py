@@ -31,11 +31,13 @@ class MGFTempTestResult:
         peak_bin_width (float): Width of the peak Bayesian Block in seconds.
         max_width_threshold (float): Maximum allowed peak-block width in seconds.
         passes_width_test (bool): Whether the peak-block width criterion passes.
-        t_centers (numpy.ndarray): Legacy Bayesian-Block center values used by
-            the significance calculation.
+        t_centers (numpy.ndarray): Legacy signed half-width values,
+            computed as (abs(right) - abs(left)) / 2 in seconds.
+            These are not arithmetic block midpoints.
         bkgd_centers (numpy.ndarray): Background-bin indices matched to the
             Bayesian-Block center values.
-        snr (numpy.ndarray): Signal-to-noise ratio estimated for each block.
+        snr (numpy.ndarray): Legacy background-only Poisson significance proxy.
+            Empty if the width test fails.
         first_significant_bin_index (int | None): Index of the first block
             exceeding the significance threshold.
         sig_snr_threshold (float): Minimum SNR used to define significant emission.
@@ -43,7 +45,8 @@ class MGFTempTestResult:
         passes_sig_timing_test (bool): Whether the rise-time criterion passes.
         passes_all (bool): Whether all temporal criteria pass.
         edges (numpy.ndarray): Bayesian-Block edges in seconds relative to trigger.
-        rates (numpy.ndarray): Mean rate in each Bayesian Block.
+        rates (numpy.ndarray): Native Bayesian Block rate in counts per second,
+            normalized by summed detector exposure.
         counts (numpy.ndarray): Total counts in each Bayesian Block.
     """
 
@@ -66,19 +69,23 @@ class MGFTempTestResult:
 
 def _build_summed_background(session):
 
-    """Combine selected NaI and BGO background models for temporal testing.
+    """Combine all fitted detector-group background models for temporal testing.
 
     Args:
         session (dict): Shared analysis state containing the fitted background
             result under ``"bkgd_fit"``.
 
     Returns:
-        BackgroundRates: Energy-integrated background rates on a common time
-            grid for use in the temporal significance calculation.
+        (:class:`~gdt.core.background.primitives.BackgroundRates`): Integrated
+            background rates on a common time grid.
 
     Raises:
-        ValueError: If no fitted background is available, or if NaI and BGO
-            background time bins are not aligned.
+        ValueError: If no fitted background or groups are available, or if
+            group background time grids differ.
+
+    Note:
+        Group rates are summed and uncertainties combined in quadrature.
+        This legacy test does not restrict backgrounds to timing detectors.
     """
 
     bkgd_result = session.get("bkgd_fit")
@@ -121,27 +128,31 @@ def run(
     Args:
         session (dict): Shared analysis state containing Bayesian-Blocks and
             background-fit results.
-        max_width (float): Maximum allowed width of the peak Bayesian Block in
-            seconds.
-        sig_snr (float): Minimum signal-to-noise ratio used to identify
-            significant emission.
-        nearest_sig_bin (float): Maximum allowed time in seconds between the
-            first significant emission and the peak.
+        max_width (float, optional): Exclusive peak-block width threshold in
+            seconds. Default is 0.025.
+        sig_snr (float, optional): Minimum signal-to-noise ratio used to identify
+            significant emission. Default is 3.5.
+        nearest_sig_bin (float, optional): Exclusive signed rise-time threshold
+            in seconds, measured from the first significant block left edge
+            to the peak block midpoint.
+            Default is 0.02.
 
     Returns:
-        MGFTempTestResult: Measured temporal quantities and individual and
-            combined pass/fail results.
+        (:class:`MGFTempTestResult`): Temporal measurements and individual
+            and combined pass/fail results.
 
     Raises:
         ValueError: If the Bayesian-Blocks result is missing.
         RuntimeError: If the Bayesian-Blocks arrays are inconsistent or a
             required background bin cannot be identified.
 
-    Notes:
+    Note:
         The peak-width and rise-time criteria implement the temporal-selection
-        approach described by Trigg et al. (2024, 2026). Keep any changes to
-        these thresholds scientifically justified and documented separately
-        from code-maintenance changes.
+        approach described by Trigg et al. (2024, 2026). The significance
+        calculation retains the original signed half-width convention and
+        uses the integrated backgrounds of all fitted groups. The rise-time
+        test uses the signed time difference. These are temporal screening
+        criteria, not a determination of physical origin.
 
     References:
         Trigg, A. C., et al. 2024, Astronomy & Astrophysics, 687, A173.
@@ -209,7 +220,7 @@ def run(
         lc_bkgd = _build_summed_background(session)
         bkgd_centers_list = []
 
-        # Match each Bayesian-Block center to the nearest lower background-bin
+        # Match each legacy signed half-width value to the lower background-bin
         # edge so the significance calculation samples the fitted background
         # on the same time grid used by the original temporal-test workflow.
         for t_center in t_centers:

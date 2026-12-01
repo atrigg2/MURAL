@@ -3,7 +3,9 @@
 This module builds binned light curves from individual prepared detector
 TTE streams and optionally overlays fitted backgrounds and Bayesian Blocks. Fitted
 backgrounds are interpolated onto the plotted light-curve time grid before
-being passed to the GDT plotting interface.
+being passed to the GDT plotting interface. In BB-overlay mode, all three
+curves are summed rates over the timing-detector set (counts/s), rather than
+the exposure-weighted average detector rate stored in the BB result.
 
 The plotting operations in this module are diagnostic only and do not modify
 the fitted background models or downstream timing and spectral results.
@@ -17,7 +19,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from gdt.core.background.fitter import BackgroundRates
-from gdt.core.binning.unbinned import bin_by_time
+from gdt.core.binning.unbinned import bin_by_time, bin_by_edges
 from gdt.core.data_primitives import TimeBins
 from gdt.core.plot.lightcurve import Lightcurve
 
@@ -30,10 +32,11 @@ class LightcurvePlotResult:
     """Store the products created by the light-curve plotting workflow.
 
     Attributes:
-        phaii: Single-detector PHAII for one-detector selection, else None.
-        data_lc: Exposure-aware summed detector light curve.
-        lc_bkgd: Background light curve used for plotting, if requested.
-        plotter: GDT light-curve plotting object.
+        phaii (:class:`~gdt.core.phaii.Phaii`, optional): Single-detector PHAII for one-detector selection, else None.
+        data_lc (:class:`~gdt.core.data_primitives.TimeBins`): Exposure-aware summed detector light curve.
+        lc_bkgd (:class:`~gdt.core.background.primitives.BackgroundRates`,
+            optional): Background light curve used for plotting.
+        plotter (:class:`~gdt.core.plot.lightcurve.Lightcurve`): GDT plot object.
         mode (str): Plotting mode used for the generated figure.
     """
 
@@ -44,7 +47,7 @@ class LightcurvePlotResult:
     mode: str
 
 
-def _build_data_lightcurve(session, bin_rate: float, time_ref: float = 0.0):
+def _build_data_lightcurve(session, bin_rate: float, time_ref: float = 0.0, *, detectors=None):
 
     """Build a binned light curve from selected per-detector TTE streams.
 
@@ -53,13 +56,14 @@ def _build_data_lightcurve(session, bin_rate: float, time_ref: float = 0.0):
             result under ``"prep"``.
         bin_rate (float): Light-curve bin width in seconds.
         time_ref (float): Reference time used to align the bin edges.
+        detectors: Optional explicit detector subset; defaults to all prepared detectors.
 
     Returns:
         tuple: Optional single-detector PHAII and summed rate light curve.
     """
 
     prep = session["prep"]
-    detectors = list(prep.prepared_detectors)
+    detectors = list(prep.prepared_detectors if detectors is None else detectors)
     if not detectors:
         raise RuntimeError("No selected detector sources for lightcurve plotting")
     phaiis = [det.source_tte.to_phaii(
@@ -113,7 +117,7 @@ def _build_data_lightcurve(session, bin_rate: float, time_ref: float = 0.0):
     return phaii, data_lc
 
 
-def _build_summed_background(session, data_lc):
+def _build_summed_background(session, data_lc, *, detectors=None):
 
     """Interpolate and combine fitted backgrounds for light-curve plotting.
 
@@ -121,6 +125,8 @@ def _build_summed_background(session, data_lc):
         session (dict): Shared analysis state containing the fitted background
             result under ``"bkgd_fit"``.
         data_lc: Data light curve whose bin edges define the target time grid.
+        detectors: Optional explicit subset; integrate and sum its individual
+            fitted backgrounds rather than all background groups.
 
     Returns:
         BackgroundRates or None: Background rates interpolated onto the data
@@ -163,11 +169,11 @@ def _build_summed_background(session, data_lc):
         source_tstop = np.asarray(background.tstop, dtype=float)
         source_centroids = 0.5 * (source_tstart + source_tstop)
 
-        rates = np.asarray(background.rates, dtype=float).squeeze()
+        rates = np.asarray(background.rates, dtype=float).reshape(-1)
         rate_unc = np.asarray(
             background.rate_uncertainty,
             dtype=float,
-        ).squeeze()
+        ).reshape(-1)
 
         # Interpolate both the fitted rate and its statistical uncertainty onto
         # the exact time-bin centers used by the plotted data light curve.
@@ -197,12 +203,22 @@ def _build_summed_background(session, data_lc):
 
         return interpolated_rates, interpolated_unc
 
-    groups = list(bkgd_result.groups.values())
-    if not groups:
-        raise ValueError("No fitted background groups are available")
+    if detectors is None:
+        backgrounds = [group.integrated_background
+                       for group in bkgd_result.groups.values()]
+    else:
+        backgrounds = []
+        for det in detectors:
+            name = det.spec.name.lower()
+            if name not in bkgd_result.detector_backgrounds:
+                raise ValueError(f"Missing fitted background for {name}")
+            backgrounds.append(bkgd_result.detector_backgrounds[name].integrate_energy(
+                *det.spec.energy_range
+            ))
+    if not backgrounds:
+        raise ValueError("No fitted backgrounds are available")
     group_rates, group_uncertainties = zip(*[
-        interpolate_background(group.integrated_background)
-        for group in groups
+        interpolate_background(background) for background in backgrounds
     ])
     rates = np.sum(group_rates, axis=0)
     rate_unc = np.sqrt(np.sum(np.square(group_uncertainties), axis=0))
@@ -220,35 +236,57 @@ def _build_summed_background(session, data_lc):
     )
 
 
-def _plot_bayesian_blocks(bb_result):
+def _summed_bb_plot_rates(bb_result, detectors):
+    """Display-only sum of per-detector rates on the existing BB edges.
 
-    """Overlay Bayesian-Block rates on the current light-curve figure.
-
-    Args:
-        bb_result: Bayesian-Blocks result containing block edges and rates.
-
-    Raises:
-        ValueError: If no Bayesian-Blocks result is provided.
+    Native BB rates are total counts / summed detector exposure. The plotted
+    light curve uses sum(counts_i / exposure_i), with energy-selected TTE
+    exposure as in the verified post-hoc plotting correction. Do not change
+    the BB result, edges, counts, or timing analysis. Multiplying by the
+    number of detectors is not exact when exposures differ.
     """
-
     if bb_result is None:
         raise ValueError("bb_result is required for plotting Bayesian Blocks.")
-    
-    edges = bb_result.edges
-    rates = bb_result.rates
+    edges = np.asarray(bb_result.edges, dtype=float)
+    if (edges.ndim != 1 or edges.size < 2 or not np.isfinite(edges).all()
+            or np.any(np.diff(edges) <= 0)):
+        raise ValueError("Invalid BB edges for plotting")
+    if len(bb_result.rates) != edges.size - 1:
+        raise ValueError("BB rate and edge counts disagree")
+    if not detectors:
+        raise ValueError("No timing detectors available for BB overlay")
 
-    if not rates:
-        print('No Bayesian blocks bins were produced (rates empty).')
-        return
-    
-    # Repeat the final block rate so the rate array matches the number of block
-    # edges required for a post-style step plot.
+    summed_rates = np.zeros(edges.size - 1, dtype=float)
+    for det in detectors:
+        events = np.asarray(det.source_tte.data.times, dtype=float)
+        counts = np.histogram(events, bins=edges)[0]
+        phaii = det.source_tte.to_phaii(bin_by_edges, edges)
+        exposure = np.asarray(phaii.data.exposure, dtype=float)
+        lo = np.asarray(phaii.data.tstart, dtype=float)
+        hi = np.asarray(phaii.data.tstop, dtype=float)
+        if (exposure.shape != counts.shape or lo.shape != counts.shape
+                or hi.shape != counts.shape or not np.isfinite(exposure).all()
+                or np.any(exposure <= 0)
+                or np.any(exposure > np.diff(edges) + 1e-8)
+                or not np.allclose(lo, edges[:-1], atol=1e-9, rtol=0)
+                or not np.allclose(hi, edges[1:], atol=1e-9, rtol=0)):
+            raise ValueError(f"Invalid per-block exposure/grid for {det.spec.name}")
+        summed_rates += counts / exposure
+    if not np.isfinite(summed_rates).all():
+        raise ValueError("Invalid summed BB overlay rates")
+    return summed_rates
+
+
+def _plot_bayesian_blocks(bb_result, detectors):
+    """Overlay summed timing-detector rates without modifying BB products."""
+    rates = _summed_bb_plot_rates(bb_result, detectors)
+    edges = bb_result.edges
     plt.step(
         edges,
-        rates + [rates[-1]],
+        np.r_[rates, rates[-1]],
         where='post',
         linewidth=2,
-        label='Bayesian Blocks',
+        label='Bayesian Blocks (summed detectors)',
     )
     plt.xlim(edges[0], edges[-1])
 
@@ -262,12 +300,17 @@ def run(session, mode: str, bin_rate: Optional[float] = None, time_ref: float = 
             background-fit, and optionally Bayesian-Blocks results.
         mode (str): Plot type. Must be ``"with_background"``,
             ``"without_background"``, or ``"with_background_and_bb"``.
+            BB-overlay mode uses only timing detectors for data, background,
+            and summed per-detector BB rates. Other modes use all prepared
+            detectors. Native BB rates and scientific products are unchanged.
         bin_rate (float, optional): Light-curve bin width in seconds. If not
             provided, the Bayesian-Blocks binning interval is used.
-        time_ref (float): Reference time used to align the light-curve bins.
+        time_ref (float, optional): Bin alignment reference in trigger-relative
+            seconds. Default is 0.0.
 
     Returns:
-        LightcurvePlotResult: Generated light-curve products and plotting
+        (:class:`~mural.lightcurve_plot.LightcurvePlotResult`): Generated
+            light-curve products and plotting
             metadata.
 
     Raises:
@@ -289,7 +332,13 @@ def run(session, mode: str, bin_rate: Optional[float] = None, time_ref: float = 
             raise ValueError("Either provide bin_rate or populate session['bb_result'].")
         bin_rate = bb_result.dt
 
-    phaii, data_lc = _build_data_lightcurve(session, bin_rate=bin_rate, time_ref=time_ref)
+    # BB is defined only for timing detectors. In this mode all three plotted
+    # products must refer to that same set (e.g. NaI without optional BGO).
+    detectors = (list(prep.timing_detectors)
+                 if mode == "with_background_and_bb" else None)
+    phaii, data_lc = _build_data_lightcurve(
+        session, bin_rate=bin_rate, time_ref=time_ref, detectors=detectors
+    )
 
     lc_bkgd = None
     lcplots = None
@@ -308,12 +357,13 @@ def run(session, mode: str, bin_rate: Optional[float] = None, time_ref: float = 
         lcplots = Lightcurve(data=data_lc)
 
     elif mode == "with_background_and_bb":
-        lc_bkgd = _build_summed_background(session, data_lc)
+        lc_bkgd = _build_summed_background(session, data_lc, detectors=detectors)
         if lc_bkgd is None:
             raise ValueError("session['bkgd_fit'] is required for plotting with background and Bayesian Blocks.")
         lcplots = Lightcurve(data=data_lc, background=lc_bkgd)
         lcplots.background._artists[0].set_label("Background")
-        _plot_bayesian_blocks(bb_result)
+        _plot_bayesian_blocks(bb_result, detectors)
+        plt.ylabel(r"Summed timing-detector count rate (counts s$^{-1}$)")
         plt.legend()
 
     else:

@@ -38,11 +38,13 @@ def energy_range_for_detector(
 
     Args:
         detector_name (str): GBM detector identifier.
-        nai_energy_range (tuple[float, float]): Energy range for NaI detectors.
-        bgo_energy_range (tuple[float, float]): Energy range for BGO detectors.
+        nai_energy_range (tuple[float, float], optional): NaI energy range in
+            keV. Default is (8.0, 900.0).
+        bgo_energy_range (tuple[float, float], optional): BGO energy range in
+            keV. Default is (200.0, 40000.0).
 
     Returns:
-        tuple[float, float]: Energy range assigned to the detector.
+        (tuple[float, float]): Energy range in keV assigned to the detector.
 
     Raises:
         ValueError: If the detector identifier is not recognized as a GBM
@@ -69,7 +71,7 @@ def background_group_for_detector(detector_name):
         detector_name (str): GBM detector identifier.
 
     Returns:
-        str: Background-fitting group identifier.
+        (str): Background-fitting group identifier, ``nai`` or ``bgo``.
 
     Raises:
         ValueError: If the detector identifier is not recognized.

@@ -34,10 +34,10 @@ class PreprocessConfig:
         nai_emax (float): NaI upper energy bound in keV.
         bgo_emin (float): BGO lower energy bound in keV.
         bgo_emax (float): BGO upper energy bound in keV.
-        src_t0 (float): Source-window start in seconds relative to trigger.
-        src_t1 (float): Source-window stop in seconds relative to trigger.
-        bkg_t0 (float): Background-window start in seconds relative to trigger.
-        bkg_t1 (float): Background-window stop in seconds relative to trigger.
+        src_t0 (float): Source-window start in seconds relative to the analysis event.
+        src_t1 (float): Source-window stop in seconds relative to the analysis event.
+        bkg_t0 (float): Background-window start in seconds relative to the analysis event.
+        bkg_t1 (float): Background-window stop in seconds relative to the analysis event.
     """
 
     burst_dir: Path
@@ -51,7 +51,7 @@ class PreprocessConfig:
     bgo_emin: float
     bgo_emax: float
 
-    # Time windows (seconds relative to trigger)
+    # Time windows (seconds relative to the analysis event)
     src_t0: float
     src_t1: float
     bkg_t0: float
@@ -76,6 +76,9 @@ class PreprocessResult:
             separately by detector.
         bgo_background: Background-sliced BGO TTE object, or ``None`` when BGO
             data are disabled or unavailable.
+        event_t0 (float): Analysis-event offset in seconds relative to the trigger.
+            Configured windows are relative to this event; prepared TTE
+            slices retain the instrument-trigger time reference.
     """
 
     config: PreprocessConfig
@@ -359,13 +362,24 @@ def event_time_from_met(burst_dir, event_met):
 
 
 def run(burst_dir, event_t0=0.0, *, detector_specs=None):
-    """Prepare selected detector streams using the registered mission adapter.
+    """Prepare detector streams using the registered mission adapter.
 
     Args:
-        burst_dir: Burst data/config directory.
-        event_t0: Analysis-event offset from the instrument trigger (seconds).
-        detector_specs: Explicit mission-adapted selection. If absent, GBM
-            inventory discovery is retained for existing single-burst callers.
+        burst_dir (str or :class:`~pathlib.Path`): Burst data directory.
+        event_t0 (float, optional): Analysis-event offset from the instrument
+            trigger, in seconds. Default is 0.0.
+        detector_specs (list of :class:`~mural.detectors.DetectorSpec`, optional):
+            Ordered detector selection. Default is None (discover available
+            GBM detectors using the preprocessing settings).
+
+    Returns:
+        (:class:`~mural.data_redux.PreprocessResult`): Prepared per-detector
+            data and compatibility merged products, or None if the directory
+            or configuration is unavailable.
+
+    Note:
+        Configured source and background windows are relative to the analysis
+        event. Prepared TTE slices retain the instrument-trigger time reference.
     """
     burst_dir = Path(burst_dir)
     if not burst_dir.exists():

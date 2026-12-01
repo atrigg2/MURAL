@@ -3,11 +3,15 @@
 This module coordinates data acquisition, preprocessing, Bayesian-Blocks
 analysis, background fitting, duration measurements, temporal tests,
 spectral fitting, and light-curve generation for individual bursts or
-CSV-defined batch runs.
+CSV-defined batch runs. TNC is the default spectral optimizer; the optional
+TNC-to-Nelder-Mead fallback is offered for time-integrated P-stat analysis.
+Fitter persistence and the native explicit/adaptive background controls
+are available through the Python APIs, not interactive menu options.
 """
 
 from pathlib import Path
 from dataclasses import replace
+import json
 from contextlib import nullcontext
 import os
 import re
@@ -62,6 +66,12 @@ def parse_args():
         dest="manifest_file",
         default=None,
         help="CSV file containing a batch list of bursts to analyze.",
+    )
+
+    parser.add_argument(
+        "--catalog-background-plan", default=None,
+        help=("Optional Stage 4 JSON plan with explicit per-event fitting "
+              "intervals; requires an entry for every batch event."),
     )
 
     parser.add_argument(
@@ -206,23 +216,40 @@ def show_spectral_stat_menu():
     print(' 0. Back')
 
 
-def show_spectral_method_menu():
+def show_spectral_method_menu(allow_fallback=False):
 
-    """Display the optimizers supported by the spectral fitting API."""
+    """Display the available spectral optimizers.
+
+    Args:
+        allow_fallback (bool, optional): If True, display the TNC plus
+            Nelder-Mead option. Default is False.
+    """
 
     print('\nSpectral fit method options:')
     print(' 1. TNC [default]')
     print(' 2. Nelder-Mead')
     print(' 3. SLSQP')
+    if allow_fallback:
+        print(' 4. TNC with Nelder-Mead fallback')
     print(' 0. Back')
 
 
-def choose_spectral_method():
+def choose_spectral_method(allow_fallback=False):
 
-    """Choose the optimizer, or return None when cancelled."""
+    """Prompt for a spectral optimizer.
+
+    Args:
+        allow_fallback (bool, optional): If True, allow TNC with Nelder-Mead
+            fallback. Default is False.
+
+    Returns:
+        (str): Optimizer name, ``"TNC+Nelder-Mead"`` for the combined option,
+            or None if cancelled. Callers translate the combined option to
+            TNC with ``optimizer_fallback=True``.
+    """
 
     while True:
-        show_spectral_method_menu()
+        show_spectral_method_menu(allow_fallback=allow_fallback)
         choice = input('Choose a spectral fit method [1]: ').strip()
 
         if choice == '0':
@@ -233,6 +260,8 @@ def choose_spectral_method():
             return 'Nelder-Mead'
         elif choice == '3':
             return 'SLSQP'
+        elif choice == '4' and allow_fallback:
+            return 'TNC+Nelder-Mead'
         else:
             print('Invalid option.')
 
@@ -437,18 +466,22 @@ def run_spectral_menu(session):
         if statistic is None:
             continue
 
-        method = choose_spectral_method()
+        method = choose_spectral_method(
+            allow_fallback=(mode == "time_integrated" and statistic.lower() == "pstat")
+        )
         if method is None:
             continue
 
         if mode == 'time_integrated':
+            optimizer_fallback = method == 'TNC+Nelder-Mead'
             print('\nRunning time-integrated spectral analysis...')
             session['spectral_result'] = spectral_fitting.run(
                 session,
                 mode='time_integrated',
                 model=model,
                 statistic=statistic,
-                method=method,
+                method="TNC" if optimizer_fallback else method,
+                optimizer_fallback=optimizer_fallback,
             )
         else:
             print('\nRunning time-resolved spectral analysis...')
@@ -657,7 +690,9 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
 
     Detailed fit parameters, detector selections, and goodness-of-fit
     diagnostics are retained in the per-burst spectral configuration rather
-    than duplicated in the aggregate batch-results CSV.
+    than duplicated in the aggregate batch-results CSV. When optimizer
+    fallback is enabled, the row also records the selected method, retry
+    and selection reasons, and per-attempt status, statistic, error and plot.
 
     Args:
         batch_row (dict): Mutable aggregate batch-results row.
@@ -680,6 +715,15 @@ def _add_spectral_result_to_batch_row(batch_row, prefix, spectral_result):
     method = getattr(spectral_result, "method_name", None)
     if method is not None:
         batch_row[f"{prefix}_method"] = method
+    attempts = getattr(spectral_result, "optimizer_attempts", None)
+    if attempts is not None:
+        batch_row[f"{prefix}_fallback_attempted"] = "Nelder-Mead" in attempts
+        batch_row[f"{prefix}_fallback_reason"] = spectral_result.fallback_reason
+        batch_row[f"{prefix}_selection_reason"] = spectral_result.selection_reason
+        for name, label in (("TNC", "tnc"), ("Nelder-Mead", "nelder_mead")):
+            info = attempts.get(name, {})
+            for key in ("status", "optimizer_success", "optimizer_message", "fit_statistic", "error", "plot"):
+                batch_row[f"{prefix}_{label}_{key}"] = info.get(key)
     # Preserve optimizer diagnostics in both event-level and interval-level CSVs.
     batch_row[f"{prefix}_optimizer_success"] = getattr(
         spectral_result, "optimizer_success", None
@@ -1142,7 +1186,9 @@ def _catalog_detectors_override(row):
     for code in re.split(r"[+,\s]+", value.lower()):
         if not code:
             continue
-        name = code if code.startswith(("n", "b")) else f"n{code}"
+        # Catalog NaI identifiers are 0..9,a,b.  Bare "b" means NaI nb,
+        # whereas only b0/b1 designate the BGO detectors.
+        name = code if code.startswith("n") or code in ("b0", "b1") else f"n{code}"
         if name not in {
             "n0", "n1", "n2", "n3", "n4", "n5", "n6",
             "n7", "n8", "n9", "na", "nb", "b0", "b1",
@@ -1278,11 +1324,16 @@ def _resolve_catalog_parent(manifest, row_index, row, archive_root):
 
 def run_batch_pipeline(manifest, selected_analyses, batch_options,
                        batch_preprocess_config=None, *, output_root=None,
-                       archive_root="/GBMdata/triggers"):
+                       archive_root="/GBMdata/triggers",
+                       catalog_background_plan=None):
     """Run catalog events with one durable status row per input event.
 
     Each event has an isolated output directory. Raw TTE/response files are
     read-only inputs, even when ``data_dir`` is supplied by the manifest.
+    The optional catalog background plan invokes the separate NaI-only pilot
+    fitter, not the native explicit-window or adaptive background API. Its
+    energy-sliced backgrounds are not guaranteed to match the full-channel
+    spectral inputs. The default batch background path remains unchanged.
     """
     archive_root = Path(archive_root).expanduser().resolve()
     output_root, output_file = _batch_output_paths(output_root)
@@ -1357,6 +1408,10 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options,
                 )
                 print(f"Using existing local data: {burst_dir}")
             else:
+                if batch_options.get("local_only", False):
+                    raise FileNotFoundError(
+                        f"LOCAL-ONLY: no data_dir for {event_id}; GBM downloads are disabled"
+                    )
                 prepared = GRB_name.run_for_trigger(
                     parent_trigger,
                     detector_override=selected_override,
@@ -1450,7 +1505,24 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options,
                     record["t90_status"] = "no_burst_interval"
                     raise RuntimeError("No resolved Bayesian Blocks burst interval")
                 stage = "background"
-                session["bkgd_fit"] = bkgd_fit.run(session)
+                if catalog_background_plan is None:
+                    session["bkgd_fit"] = bkgd_fit.run(session)
+                    record["background_strategy"] = "legacy"
+                else:
+                    # Load the experimental catalog background path only
+                    # when an explicit plan is supplied.
+                    from . import catalog_background
+                    policy = catalog_background.select_plan_entry(
+                        catalog_background_plan, parent_trigger, event_met
+                    )
+                    session["bkgd_fit"] = catalog_background.run(session, policy)
+                    record["background_strategy"] = "catalog_multi_interval_polynomial"
+                    record["background_polynomial_order"] = int(
+                        session["bkgd_fit"].nai.best_order
+                    )
+                    record["background_fit_ranges"] = json.dumps(
+                        policy["fit_ranges"]
+                    )
                 if session["bkgd_fit"] is None:
                     raise RuntimeError("Background fit returned no result")
                 record["background_groups"] = ",".join(session["bkgd_fit"].groups)
@@ -1515,6 +1587,7 @@ def run_batch_pipeline(manifest, selected_analyses, batch_options,
                         session, mode="time_integrated",
                         model=options["model"], statistic=options["statistic"],
                         method=options.get("method", "TNC"),
+                        optimizer_fallback=options.get("optimizer_fallback", False),
                     )
                     if fit is None:
                         raise RuntimeError("Time-integrated spectral fit returned no result")
@@ -1708,16 +1781,20 @@ def main():
                 return 0
 
             print("\nChoose batch time-integrated spectral fit method:")
-            spectral_method = choose_spectral_method()
+            spectral_method = choose_spectral_method(
+                allow_fallback=(spectral_statistic.lower() == "pstat")
+            )
 
             if spectral_method is None:
                 print("Time-integrated spectral fitting was selected, but no method was chosen.")
                 return 0
 
+            optimizer_fallback = spectral_method == "TNC+Nelder-Mead"
             batch_options["spectral_time_integrated"] = {
                 "model": spectral_model,
                 "statistic": spectral_statistic,
-                "method": spectral_method,
+                "method": "TNC" if optimizer_fallback else spectral_method,
+                "optimizer_fallback": optimizer_fallback,
             }
 
         if "spectral_time_resolved" in selected_analyses:
@@ -1779,6 +1856,11 @@ def main():
         for key, value in batch_options.items():
             print(f" - {key}: {value}")
 
+        catalog_background_plan = None
+        if args.catalog_background_plan is not None:
+            with Path(args.catalog_background_plan).expanduser().open() as f:
+                catalog_background_plan = json.load(f)
+
         run_batch_pipeline(
             manifest,
             selected_analyses,
@@ -1786,6 +1868,7 @@ def main():
             batch_preprocess_config=batch_preprocess_config,
             output_root=args.output_root,
             archive_root=args.archive_root,
+            catalog_background_plan=catalog_background_plan,
         )
 
         return 0

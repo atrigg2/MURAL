@@ -1,11 +1,16 @@
-"""Run Bayesian-Blocks timing analysis on merged Fermi GBM TTE data.
+"""Run detector-resolved Bayesian-Blocks timing analysis.
 
-This module bins the merged event stream at a configurable time resolution,
-computes Bayesian-Block edges from the resulting event counts using a
-change-point prior derived from the original unbinned event population,
-measures the count rate and total counts in each block, and persists the
-timing settings used by downstream duration, background, and plotting
-analyses.
+Energy-selected source events from the prepared timing detectors are binned
+on a common trigger-relative grid and their counts are summed. Astropy
+computes the block boundaries using the Events prior derived from the total
+unbinned event count. GDT supplies individual-detector exposures from
+full-energy TTE so deadtime is retained, including events outside the source
+energy band. Native block rates are total counts divided by total detector
+exposure; they are not summed individual-detector count rates. The latter
+normalization is calculated separately by the light-curve plotting module.
+
+The timing YAML stores the effective BB settings and event-source metadata.
+The returned BBResult supplies the boundaries for downstream analyses.
 """
 
 from dataclasses import dataclass
@@ -32,11 +37,17 @@ class BBResult:
     Attributes:
         edges (list[float]): Bayesian-Block boundaries in seconds relative to
             trigger time.
-        rates (list[float]): Mean count rate in each block.
-        counts (list[float]): Total counts in each block.
+        rates (list[float]): Total counts divided by summed detector exposure
+            in each block, in counts/s (exposure-weighted detector rate).
+        counts (list[float]): Total energy-selected timing-detector counts
+            in each block.
         p0 (float): Bayesian-Blocks false-alarm probability.
         dt (float): Time-bin width in seconds used for the binned
-            Bayesian-Blocks input and for measuring block rates.
+            Bayesian-Blocks input.
+        duration_edges (list[float] or None): Timing-detector block boundaries
+            for duration measurements, in trigger-relative seconds. Native
+            results contain the complete edge list, including exterior blocks.
+        event_source (str): Detector-resolved or legacy merged-stream provenance.
     """
 
     edges: List[float]
@@ -169,17 +180,27 @@ def run(session, p0: float = 0.05, dt: float = 0.002, do_plot: bool = True) -> B
     """Compute Bayesian Blocks for the prepared burst event stream.
 
     Args:
-        session (dict): Shared analysis state containing a ``prep`` result with
-            merged source TTE data.
-        p0 (float): Default Bayesian-Blocks false-alarm probability. A saved
-            timing configuration takes precedence when available.
-        dt (float): Default time-bin width in seconds used to construct the
-            binned Bayesian-Blocks input and to measure each block's rate
-            and counts.
-        do_plot (bool): Reserved plotting option; currently unused.
+        session (dict): Shared analysis state containing ``prep`` with paired
+            energy-selected source TTE and full-energy background TTE for
+            each timing detector.
+        p0 (float, optional): Bayesian-Blocks false-alarm probability. Default
+            is 0.05; a saved timing configuration takes precedence.
+        dt (float, optional): Fine-grid width in seconds for the binned
+            Bayesian-Blocks input. Default is 0.002 s; a saved timing
+            configuration takes precedence. Block counts and exposures are measured on the
+            resulting variable-width intervals.
+        do_plot (bool, optional): Reserved plotting option, currently unused.
+            Default is True.
 
     Returns:
-        BBResult: Block edges, rates, counts, and effective timing settings.
+        (:class:`~mural.BB_analysis.BBResult`): Block edges, native rates,
+            counts, dedicated duration edges,
+            event-source provenance, and effective timing settings.
+
+    Raises:
+        ValueError: Invalid dt or p0.
+        RuntimeError: Missing or inconsistent detector streams, invalid grid,
+            unconserved counts, or invalid block boundaries or exposures.
     """
 
     prep = session['prep']

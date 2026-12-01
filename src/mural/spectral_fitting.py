@@ -2,17 +2,25 @@
 
 This module prepares detector-specific source spectra, response matrices, and
 background models for spectral fitting with GDT. It supports power-law,
-Comptonized, and Band models with C-stat, P-stat, or PG-stat likelihoods, and
-can select a preferred model from fit-statistic improvements.
+Comptonized, Band, blackbody, and double-blackbody models with C-stat, P-stat,
+or PG-stat. The best-fit comparison considers power-law, Comptonized, and
+Band models using fixed fit-statistic improvement thresholds.
 
-Spectral fit parameters, fluence estimates, model comparisons, and diagnostic
-plots are saved alongside the burst dataset for later analysis.
+TNC is the default optimizer. Time-integrated P-stat fits can optionally
+retry with Nelder-Mead and save native GDT fitters. Optimizer convergence,
+parameter quality, and goodness of fit are distinct diagnostics, not a
+scientific certification. Results and plots are saved in the configured
+analysis output directory.
 """
 
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Tuple
 import re
+import shutil
+from importlib.metadata import version
+from uuid import uuid4
+from hashlib import sha256
 
 import numpy as np
 
@@ -46,6 +54,7 @@ from .config_loader import (
     save_burst_spectral_config,
     burst_spectral_config_path,
     burst_output_dir_from_data_dir,
+    save_yaml_config,
 )
 
 @dataclass
@@ -58,16 +67,27 @@ class SpectralFitResult:
             ``"time_resolved"``.
         model_name (str): Spectral model used for the fit.
         statistic_name (str): Fit statistic used by the spectral fitter.
-        src_range: Source time interval in seconds for an individual fit.
-        detectors: Detector identifiers included in the fit.
-        fitter: GDT spectral fitter for an individual fit.
-        model: GDT spectral model associated with the fit.
-        resolved_results: Individual fit results for time-resolved analysis.
-        parameters: Best-fit parameter values and uncertainties.
-        fluence: Photon- and energy-fluence estimates and uncertainties.
-        gof: Goodness-of-fit result for an individual spectral fit.
-        optimizer_success: GDT optimizer convergence flag; not scientific certification.
-        optimizer_message: Message returned by the optimizer.
+        src_range ((float, float)): Source interval in seconds relative to the instrument trigger.
+        detectors (list of str): Detector identifiers included in the fit.
+        fitter (:class:`~gdt.core.spectra.fitting.SpectralFitter`):
+            GDT spectral fitter for an individual fit.
+        model (:class:`~gdt.core.spectra.functions.Function`):
+            GDT spectral model associated with the fit.
+        resolved_results (list, optional): Individual fit results for time-resolved analysis.
+        parameters (list, optional): Best-fit parameter values and uncertainties.
+        fluence (dict, optional): Photon- and energy-fluence estimates and uncertainties.
+        gof (:class:`~mural.spectral_gof.SpectralGOFResult`, optional):
+            Goodness-of-fit result for an individual spectral fit.
+        optimizer_success (bool, optional): Numerical convergence flag; None
+            if unavailable. This flag is not a goodness-of-fit assessment.
+        optimizer_message (str, optional): Message returned by the optimizer.
+        method_name (str, optional): Selected optimizer name for an individual fit.
+        quality_flags (list of str, optional): Warnings about convergence, parameters, or fluence.
+        plot_path (:class:`~pathlib.Path`, optional): Optimizer-specific diagnostic spectral plot.
+        optimizer_attempts (dict, optional): Per-method diagnostics when fallback is enabled.
+        selection_reason (str, optional): Reason for choosing the returned optimizer result.
+        fallback_reason (str, optional): Reason for attempting Nelder-Mead, if attempted.
+        fitter_archive (dict, optional): Native GDT archive paths and provenance, if requested.
     """
 
     mode: str
@@ -85,6 +105,11 @@ class SpectralFitResult:
     quality_flags: Any = None
     optimizer_success: bool = None
     optimizer_message: str = None
+    plot_path: Any = None
+    optimizer_attempts: Any = None
+    selection_reason: str = None
+    fallback_reason: str = None
+    fitter_archive: Any = None
 
 
 def _get_model(model: str):
@@ -271,7 +296,8 @@ def _time_integrated_interval_from_bb(session) -> Tuple[float, float]:
     return float(edges[1]), float(edges[-2])
 
 
-def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_name):
+def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_name,
+                              method_name=None):
 
     """Create and save a diagnostic spectral-fit plot.
 
@@ -304,6 +330,9 @@ def _plot_time_integrated_fit(session, fitter, src_range, model_name, statistic_
     outdir.mkdir(parents=True, exist_ok=True)
 
     outfile = outdir / f"{burst_name}_{model_name}_{statistic_name}_({src_range[0]:.6f}_{src_range[1]:.6f}).png"
+
+    if method_name is not None:
+        outfile = outfile.with_name(f"{outfile.stem}_{method_name}{outfile.suffix}")
 
     modelplot = ModelFit(fitter=fitter, interactive=True)
 
@@ -668,7 +697,7 @@ def _print_spectral_quality_warning(flags, method_name):
     print("  Flags: " + ", ".join(flags))
     print(f"  Consider repeating with another optimizer ({alternatives})")
     print("  and compare fit statistic, parameters, and uncertainties.")
-    print("  No automatic retry was performed; this fit is not certified.")
+    print("  This fit is not certified.")
 
 
 def _print_fluence(
@@ -1016,6 +1045,10 @@ def _save_spectral_fit_config(
     quality_flags=None,
     optimizer_success=None,
     optimizer_message=None,
+    optimizer_attempts=None,
+    selection_reason=None,
+    fallback_reason=None,
+    fitter_archive=None,
 ):
 
     """Save one spectral-fit result to the burst spectral configuration.
@@ -1065,8 +1098,8 @@ def _save_spectral_fit_config(
             "nai": [float(cfg.nai_emin), float(cfg.nai_emax)],
             "bgo": [float(cfg.bgo_emin), float(cfg.bgo_emax)],
         },
-        "fit_statistic": float(fitter.statistic),
-        "dof": int(fitter.dof),
+        "fit_statistic": float(fitter.statistic) if fitter is not None else None,
+        "dof": int(fitter.dof) if fitter is not None else None,
         "parameters": parameters,
         "fluence": _fluence_to_yaml(fluence),
         "quality_flags": list(quality_flags or []),
@@ -1078,6 +1111,30 @@ def _save_spectral_fit_config(
         "goodness_of_fit": _gof_to_yaml(gof),
         "plot": str(plot_path) if plot_path is not None else None,
     }
+
+    background_settings = getattr(session.get("bkgd_fit"), "fit_settings", None)
+    if background_settings and background_settings.get("strategy") in (
+            "explicit_fit_ranges", "adaptive_bb_exclusion"):
+        # Actual fitted intervals are group-specific, not BB-derived estimates.
+        fit_record.pop("background_intervals", None)
+        fit_record["background_fit_settings"] = background_settings
+        fit_record["time_reference"] = "trigger_relative_seconds"
+        fit_record["event_t0"] = float(prep.event_t0)
+
+    if optimizer_attempts is not None:
+        fit_record.update({
+            "optimizer_attempts": optimizer_attempts,
+            "fallback_attempted": "Nelder-Mead" in optimizer_attempts,
+            "fallback_reason": fallback_reason,
+            "selection_reason": selection_reason,
+            "selected_method": method_name if fitter is not None else None,
+        })
+
+    if fitter_archive is not None:
+        fit_record["fitter_archive"] = fitter_archive
+        # A separate, versioned copy remains available even if later fits
+        # modify the ordinary spectral configuration and canonical plot.
+        save_yaml_config(fitter_archive["manifest"], fit_record)
 
     spectral_config[analysis_mode]["fits"].append(fit_record)
 
@@ -1193,6 +1250,8 @@ def _fit_time_integrated_single_model(
     src_range: Tuple[float, float] = None,
     method: str = "TNC",
     fluence_energy_range=None,
+    optimizer_fallback=False,
+    save_fitters=False,
 ) -> SpectralFitResult:
 
     """Fit one spectral model over a single source interval.
@@ -1202,8 +1261,15 @@ def _fit_time_integrated_single_model(
             Bayesian-Blocks results.
         model (str): Spectral model to fit.
         statistic (str): Fit statistic to use.
-        src_range (tuple, optional): Explicit source interval in seconds. If
-            omitted, the integrated Bayesian-Block interval is used.
+        src_range (tuple, optional): Trigger-relative source interval in seconds.
+            If omitted, the integrated Bayesian-Block interval is used.
+        method (str): Initial optimizer, default TNC.
+        fluence_energy_range ((float, float), optional): Fluence integration
+            bounds in keV. Default is None (use the configured energy limits).
+        optimizer_fallback (bool, optional): If True, retry an unsuccessful
+            TNC attempt with Nelder-Mead. Default is False.
+        save_fitters (bool, optional): If True, save native GDT fitters and
+            provenance. Default is False.
 
     Returns:
         SpectralFitResult: Completed fit, parameter estimates, fluence, and
@@ -1228,7 +1294,7 @@ def _fit_time_integrated_single_model(
 
     spectral_model, model_name = _get_model(model)
     fitter_class, statistic_name = _get_fitter_class(statistic)
-    method_name, fit_options = _get_fit_method(method)
+    method_name, _ = _get_fit_method(method)
 
     analysis_mode = "time_resolved" if src_range is not None else "time_integrated"
 
@@ -1273,6 +1339,186 @@ def _fit_time_integrated_single_model(
         )
     bkgds = [detector_backgrounds[d.lower()] for d in detectors]
 
+    # Preserve the historical default for existing callers, while allowing
+    # validation to report fluence in a fixed, independent energy band.
+    default_fluence_emax = cfg.bgo_emax if cfg.use_bgo else cfg.nai_emax
+    energy_range = (
+        (cfg.nai_emin, default_fluence_emax)
+        if fluence_energy_range is None else fluence_energy_range
+    )
+    energy_range = tuple(float(value) for value in energy_range)
+    if (len(energy_range) != 2 or
+            not np.all(np.isfinite(energy_range)) or
+            energy_range[0] <= 0 or energy_range[1] <= energy_range[0]):
+        raise ValueError("fluence_energy_range must be (positive_min, larger_max)")
+
+    completed_fits = {}
+
+    def attempt(name):
+        # Independent model initialization, as in the validated standalone.
+        attempt_model = spectral_model if name == method_name else _get_model(model)[0]
+        _, options = _get_fit_method(name)
+        result = _fit_prepared_model(
+            session, analysis_mode, model_name, statistic_name, name, options,
+            src_range, detectors, fitter_class, attempt_model, phas, bkgds, rsps,
+            selected_specs, energy_range,
+        )
+        if save_fitters and result is not None:
+            completed_fits[name] = result
+        return result
+
+    attempts = None
+    reason = fallback_reason = None
+    if optimizer_fallback:
+        fit_result, attempts, reason, fallback_reason = _run_optimizer_fallback(attempt)
+    else:
+        fit_result = attempt(method_name)
+
+    if fit_result is None:
+        if attempts is None:
+            raise RuntimeError("MURAL spectral fitting returned no result")
+        # Persist both errors even when there is no fit to return.
+        _save_spectral_fit_config(
+            session, analysis_mode, model_name, statistic_name, None, {},
+            src_range, detectors, None, None, None, None, None,
+            optimizer_attempts=attempts, selection_reason=reason,
+            fallback_reason=fallback_reason,
+        )
+        raise RuntimeError("Both spectral optimizers failed: " + "; ".join(
+            f"{name}: {info['error']}" for name, info in attempts.items()
+        ))
+
+    fit_result.optimizer_attempts = attempts
+    fit_result.selection_reason = reason
+    fit_result.fallback_reason = fallback_reason
+    selected_method = fit_result.method_name
+    _, selected_options = _get_fit_method(selected_method)
+    # Preserve the historical canonical filename for the selected solution.
+    # Method-specific files remain available for direct comparison.
+    plot_path = fit_result.plot_path
+    if plot_path is not None:
+        canonical = plot_path.with_name(
+            plot_path.stem.removesuffix("_" + selected_method) + plot_path.suffix
+        )
+        if canonical != plot_path:
+            try:
+                shutil.copy2(plot_path, canonical)
+            except OSError as exc:
+                print(f"Warning: could not restore chosen-method plot: {exc}")
+
+    if save_fitters:
+        fit_result.fitter_archive = _save_native_fitters(
+            session, fit_result, completed_fits, fitter_class, phas, bkgds,
+            rsps, selected_specs, energy_range,
+        )
+
+    _save_spectral_fit_config(
+        session, analysis_mode, model_name, statistic_name, selected_method,
+        selected_options, src_range, detectors, fit_result.fitter,
+        fit_result.parameters, fit_result.fluence, fit_result.gof, plot_path,
+        quality_flags=fit_result.quality_flags,
+        optimizer_success=fit_result.optimizer_success,
+        optimizer_message=fit_result.optimizer_message,
+        optimizer_attempts=attempts, selection_reason=reason,
+        fallback_reason=fallback_reason,
+        fitter_archive=fit_result.fitter_archive,
+    )
+    return fit_result
+
+
+def _save_native_fitters(session, selected, completed, fitter_class,
+                         phas, bkgds, rsps, specs, energy_range):
+    """Save GDT fitters and immutable fit-specific provenance, never refit.
+
+    GDT's native load() uses pickle. Archives must only be loaded from trusted
+    sources, with the original GDT version. The unfitted recovery archive is
+    for a completed, explicitly nonconverged TNC without a completed NM fit.
+    """
+    from . import __version__ as mural_version
+
+    prep = session["prep"]
+    bb = session["bb_result"]
+    background = session["bkgd_fit"]
+    root = burst_output_dir_from_data_dir(prep.config.burst_dir).resolve()
+    folder = root / "spectral_fitters" / selected.statistic_name / selected.model_name / uuid4().hex
+    folder.mkdir(parents=True, exist_ok=False)
+
+    def save(fitter, filename):
+        path = folder / filename
+        fitter.save(str(path))  # Native GDT serialization.
+        return {"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest()}
+
+    try:
+        archive = {
+            "schema_version": 1,
+            "gdt_version": version("astro-gdt"),
+            "mural_version": mural_version,
+            "manifest": str(folder / "manifest.yaml"),
+            "burst_dir": str(Path(prep.config.burst_dir).resolve()),
+            "event_t0": float(prep.event_t0),
+            "source_window": [float(prep.config.src_t0), float(prep.config.src_t1)],
+            "background_window": [float(prep.config.bkg_t0), float(prep.config.bkg_t1)],
+            "source_interval": [float(v) for v in selected.src_range],
+            "fluence_energy_range": [float(v) for v in energy_range],
+            "bayesian_blocks": {
+                "edges": [float(v) for v in bb.edges],
+                "p0": float(bb.p0), "dt": float(bb.dt),
+                "duration_edges": ([float(v) for v in bb.duration_edges]
+                                   if bb.duration_edges is not None else None),
+            },
+            "background_fit_settings": getattr(background, "fit_settings", None),
+            "background_groups": {
+                group: {"best_order": int(summary.best_order),
+                        "tested_orders": [int(v) for v in summary.tested_orders]}
+                for group, summary in background.groups.items()
+            },
+            "detector_products": [
+                {"name": spec.name, "tte_path": str(spec.tte_path),
+                 "response_path": (str(spec.response_path)
+                                   if spec.response_path is not None else None),
+                 "energy_range": [float(v) for v in spec.energy_range],
+                 "channel_mask": np.asarray(pha.channel_mask, dtype=bool).tolist(),
+                 "exposure": float(pha.exposure)}
+                for spec, pha in zip(specs, phas)
+            ],
+            "completed": {},
+            "recovery": None,
+        }
+        for name, result in completed.items():
+            record = save(result.fitter, f"{name}_completed.npz")
+            record.update({"fit_statistic": float(result.fitter.statistic),
+                           "dof": int(result.fitter.dof),
+                           "optimizer_success": result.optimizer_success})
+            if result.plot_path is not None:
+                plot = folder / f"{name}.png"
+                shutil.copy2(result.plot_path, plot)
+                record["plot"] = str(plot)
+            archive["completed"][name] = record
+        tnc = completed.get("TNC")
+        if (tnc is not None and tnc.optimizer_success is False
+                and "Nelder-Mead" not in completed):
+            name, options = _get_fit_method("Nelder-Mead")
+            recovery = fitter_class(phas, bkgds, rsps, method=name)
+            archive["recovery"] = {
+                **save(recovery, "Nelder-Mead_unfitted.npz"),
+                "method": name, "fit_options": options, "status": "unfitted",
+            }
+    except Exception:
+        # Never leave an incomplete archive looking usable. This directory
+        # was created exclusively by this call and has a unique identifier.
+        shutil.rmtree(folder)
+        raise
+    print(f"Saved native GDT fitter archives: {folder}")
+    return archive
+
+
+def _fit_prepared_model(
+    session, analysis_mode, model_name, statistic_name, method_name, fit_options,
+    src_range, detectors, fitter_class, spectral_model, phas, bkgds, rsps,
+    selected_specs, energy_range,
+):
+    """Fit a fresh model/fitter using already prepared detector products."""
+    burst_dir = Path(session["prep"].config.burst_dir)
     fitter = fitter_class(
         phas,
         bkgds,
@@ -1303,6 +1549,7 @@ def _fit_time_integrated_single_model(
         src_range,
         model_name,
         statistic_name,
+        method_name=method_name,
     )
 
     parameters = _print_fit_parameters(
@@ -1310,19 +1557,6 @@ def _fit_time_integrated_single_model(
         spectral_model,
         confidence_level=0.9,
     )
-
-    # Preserve the historical default for existing callers, while allowing
-    # validation to report fluence in a fixed, independent energy band.
-    default_fluence_emax = cfg.bgo_emax if cfg.use_bgo else cfg.nai_emax
-    energy_range = (
-        (cfg.nai_emin, default_fluence_emax)
-        if fluence_energy_range is None else fluence_energy_range
-    )
-    energy_range = tuple(float(value) for value in energy_range)
-    if (len(energy_range) != 2 or
-            not np.all(np.isfinite(energy_range)) or
-            energy_range[0] <= 0 or energy_range[1] <= energy_range[0]):
-        raise ValueError("fluence_energy_range must be (positive_min, larger_max)")
 
     fluence = _print_fluence(
         fitter,
@@ -1355,6 +1589,7 @@ def _fit_time_integrated_single_model(
         quality_flags=quality_flags,
         optimizer_success=optimizer_success,
         optimizer_message=optimizer_message,
+        plot_path=plot_path,
     )
 
     if statistic_name in {
@@ -1388,26 +1623,105 @@ def _fit_time_integrated_single_model(
             f"supported for {statistic_name}."
         )
 
-    _save_spectral_fit_config(
-        session,
-        analysis_mode,
-        model_name,
-        statistic_name,
-        method_name,
-        fit_options,
-        src_range,
-        detectors,
-        fitter,
-        parameters,
-        fluence,
-        fit_result.gof,
-        plot_path,
-        quality_flags=quality_flags,
-        optimizer_success=optimizer_success,
-        optimizer_message=optimizer_message,
-    )
-
     return fit_result
+
+
+def _finite_fit_statistic(fit):
+    try:
+        value = float(fit.fitter.statistic)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    return value if np.isfinite(value) else None
+
+
+def _run_optimizer_fallback(attempt):
+    """Try TNC, then Nelder-Mead if TNC fails or is not converged.
+
+    Args:
+        attempt (callable): Function taking an optimizer name and returning
+            an individual spectral-fit result.
+
+    Returns:
+        (tuple): Selected fit (or None if both attempts fail), per-optimizer
+            diagnostics, selection reason, and fallback reason.
+
+    Note:
+        Prefer the smaller finite P-stat regardless of convergence. If the
+        statistics tie or both are nonfinite, prefer a converged NM over a
+        nonconverged or unknown TNC; otherwise retain TNC. Retain the sole
+        completed fit if only one attempt succeeds. No GOF screening is
+        applied by this selection policy.
+    """
+    fits, attempts = {}, {}
+    fallback_reason = None
+    for name in ("TNC", "Nelder-Mead"):
+        if name == "Nelder-Mead":
+            tnc = attempts["TNC"]
+            if tnc["status"] == "completed" and tnc["optimizer_success"] is True:
+                break
+            fallback_reason = (
+                "tnc_exception" if tnc["status"] == "error"
+                else "tnc_optimizer_not_converged_or_unknown"
+            )
+        print(f"Optimizer attempt: {name}")
+        try:
+            fit = attempt(name)
+            if fit is None:
+                raise RuntimeError("MURAL spectral fitting returned no result")
+            info = {
+                "status": "completed",
+                "optimizer_success": fit.optimizer_success,
+                "optimizer_message": fit.optimizer_message,
+                "fit_statistic": _finite_fit_statistic(fit),
+                "raw_fit_statistic": float(fit.fitter.statistic),
+                "dof": int(fit.fitter.dof),
+                "parameters": fit.parameters,
+                "fluence": _fluence_to_yaml(fit.fluence),
+                "quality_flags": list(fit.quality_flags or []),
+                "goodness_of_fit": _gof_to_yaml(fit.gof),
+                "plot": str(fit.plot_path) if fit.plot_path is not None else None,
+                "error": None,
+            }
+            fits[name] = fit
+            attempts[name] = info
+        except Exception as exc:
+            attempts[name] = {
+                "status": "error", "optimizer_success": None,
+                "optimizer_message": None, "fit_statistic": None,
+                "raw_fit_statistic": None, "dof": None, "parameters": None, "fluence": None,
+                "quality_flags": [], "goodness_of_fit": None, "plot": None,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            print(f"{name} failed: {exc}")
+
+    if not fits:
+        return None, attempts, "both_methods_error", fallback_reason
+    if len(fits) == 1:
+        selected = next(iter(fits))
+        reason = "only_available_fit"
+    else:
+        tnc, nm = attempts["TNC"], attempts["Nelder-Mead"]
+        a, b = tnc["fit_statistic"], nm["fit_statistic"]
+        nm_converged = nm["optimizer_success"] is True and tnc["optimizer_success"] is not True
+        if a is not None and b is not None:
+            if b < a:
+                selected, reason = "Nelder-Mead", "nelder_mead_lower_pstat"
+            elif a < b:
+                selected, reason = "TNC", "tnc_lower_pstat"
+            elif nm_converged:
+                selected, reason = "Nelder-Mead", "equal_pstat_nelder_mead_converged"
+            else:
+                selected, reason = "TNC", "equal_pstat_keep_tnc"
+        elif b is not None:
+            selected, reason = "Nelder-Mead", "only_nelder_mead_finite_pstat"
+        elif a is not None:
+            selected, reason = "TNC", "only_tnc_finite_pstat"
+        elif nm_converged:
+            selected, reason = "Nelder-Mead", "neither_stat_finite_nelder_mead_converged"
+        else:
+            selected, reason = "TNC", "neither_stat_finite_keep_tnc"
+    print(f"Selected optimizer: {selected} ({reason})")
+    return fits[selected], attempts, reason, fallback_reason
 
 
 def _fit_best_model_for_src_range(
@@ -1517,6 +1831,8 @@ def _run_time_integrated(
     statistic: str = "pstat",
     method: str = "TNC",
     fluence_energy_range=None,
+    optimizer_fallback=False,
+    save_fitters=False,
 ) -> SpectralFitResult:
 
     """Run a time-integrated spectral analysis.
@@ -1552,6 +1868,8 @@ def _run_time_integrated(
             statistic=statistic,
             method=method,
             fluence_energy_range=fluence_energy_range,
+            optimizer_fallback=optimizer_fallback,
+            save_fitters=save_fitters,
         )
 
     return _fit_time_integrated_single_model(
@@ -1560,6 +1878,8 @@ def _run_time_integrated(
         statistic=statistic,
         method=method,
         fluence_energy_range=fluence_energy_range,
+        optimizer_fallback=optimizer_fallback,
+        save_fitters=save_fitters,
     )
 
 
@@ -1568,6 +1888,8 @@ def _fit_time_integrated_best_model(
     statistic: str,
     method: str = "TNC",
     fluence_energy_range=None,
+    optimizer_fallback=False,
+    save_fitters=False,
 ) -> SpectralFitResult:
 
     """Select the preferred model for the integrated source interval.
@@ -1587,6 +1909,8 @@ def _fit_time_integrated_best_model(
         statistic=statistic,
         method=method,
         fluence_energy_range=fluence_energy_range,
+        optimizer_fallback=optimizer_fallback,
+        save_fitters=save_fitters,
     )
 
     comptonized_result = _fit_time_integrated_single_model(
@@ -1595,6 +1919,8 @@ def _fit_time_integrated_best_model(
         statistic=statistic,
         method=method,
         fluence_energy_range=fluence_energy_range,
+        optimizer_fallback=optimizer_fallback,
+        save_fitters=save_fitters,
     )
 
     band_result = _fit_time_integrated_single_model(
@@ -1603,6 +1929,8 @@ def _fit_time_integrated_best_model(
         statistic=statistic,
         method=method,
         fluence_energy_range=fluence_energy_range,
+        optimizer_fallback=optimizer_fallback,
+        save_fitters=save_fitters,
     )
 
     delta_pl_comp = powerlaw_result.fitter.statistic - comptonized_result.fitter.statistic
@@ -1764,33 +2092,70 @@ def run(
     interval_mode: str = None,
     interval_input=None,
     fluence_energy_range=None,
+    optimizer_fallback=False,
+    save_fitters=False,
 ) -> SpectralFitResult:
 
-    """Run time-integrated or time-resolved spectral fitting.
+    """Run time-integrated or time-resolved spectral fitting with GDT.
 
     Args:
-        session (dict): Shared analysis state containing the required
-            preprocessing and timing products.
-        mode (str): Spectral-analysis mode, either ``"time_integrated"`` or
-            ``"time_resolved"``.
-        model (str): Spectral model to fit, or ``"best_fit"`` to compare
-            supported candidate models.
-        statistic (str): Fit statistic to use.
-        interval_mode (str, optional): Time-resolved interval definition mode.
-        interval_input (dict, optional): User-defined interval settings for
-            time-resolved fitting.
-        fluence_energy_range (tuple, optional): Explicit fluence integration
-            band, independent of detector fit ranges, for time-integrated mode.
-            None preserves the existing fitting-range-derived behavior.
+        session (dict): Analysis state containing preprocessing, Bayesian-Block,
+            and background-fit products.
+        mode (str, optional): ``"time_integrated"`` (default) or ``"time_resolved"``.
+        model (str, optional): ``"powerlaw"``, ``"comptonized"`` (default),
+            ``"band"``, ``"blackbody"``, ``"double_blackbody"``, or ``"best_fit"``
+            to compare power-law, Comptonized, and Band models.
+        statistic (str, optional): ``"cstat"``, ``"pstat"`` (default), or
+            ``"pgstat"``.
+        method (str, optional): Optimizer name: TNC (default), Nelder-Mead,
+            or SLSQP.
+        interval_mode (str, optional): ``"bb_intervals"`` or ``"user_intervals"``
+            for time-resolved fitting. Default is None; specify the interval
+            mode for time-resolved analysis.
+        interval_input (dict, optional): User-defined time-resolved interval
+            settings. Default is None.
+        fluence_energy_range ((float, float), optional): Fluence integration
+            bounds in keV for time-integrated fits. Default is None (derive
+            the bounds from the configured NaI/BGO energy limits).
+        optimizer_fallback (bool, optional): If True, retry a failed or
+            nonconverged TNC attempt with Nelder-Mead. Default is False.
+        save_fitters (bool, optional): If True, save native GDT fitter archives
+            and associated provenance. Default is False.
 
     Returns:
-        SpectralFitResult: Completed spectral-analysis result.
+        (:class:`~mural.spectral_fitting.SpectralFitResult`): Spectral fit
+            products or a collection of time-resolved fit results.
 
     Raises:
-        ValueError: If the requested analysis mode is unsupported.
+        ValueError: If the requested mode, model, statistic, or option
+            combination is unsupported.
+
+    Note:
+        Fallback and fitter persistence are supported only for time-integrated
+        P-stat fits with TNC. Fallback uses independently initialized models
+        and the same detector products. A converged TNC fit is not retried.
+        Otherwise the preferred completed fit is selected by finite P-stat,
+        with convergence used to break ties. Convergence does not establish
+        goodness of fit.
+
+        Persistence uses :meth:`~gdt.core.spectra.fitting.SpectralFitter.save`
+        for completed fits. An unfitted Nelder-Mead archive is also saved for
+        an explicitly nonconverged TNC fit with no completed NM attempt.
+        Load only trusted archives with compatible GDT software because GDT
+        deserialization uses pickle. Automated independent recovery is not
+        part of this API.
     """
 
     mode = mode.lower()
+    if optimizer_fallback and (mode != "time_integrated" or
+                               statistic.lower() != "pstat" or
+                               _get_fit_method(method)[0] != "TNC"):
+        raise ValueError("optimizer_fallback requires time_integrated P-stat with TNC")
+
+    if save_fitters and (mode != "time_integrated" or
+                         statistic.lower() != "pstat" or
+                         _get_fit_method(method)[0] != "TNC"):
+        raise ValueError("save_fitters requires time_integrated P-stat with TNC")
 
     if mode == "time_integrated":
         return _run_time_integrated(
@@ -1799,6 +2164,8 @@ def run(
             statistic=statistic,
             method=method,
             fluence_energy_range=fluence_energy_range,
+            optimizer_fallback=optimizer_fallback,
+            save_fitters=save_fitters,
         )
 
     elif mode == "time_resolved":

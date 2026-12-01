@@ -66,7 +66,7 @@ def _normalize_column_name(name: str) -> str:
         name (str): Input column name from the CSV manifest.
 
     Returns:
-        str: Normalized column name after whitespace, case, separator,
+        (str): Normalized column name after whitespace, case, separator,
             and alias handling.
     """
 
@@ -81,22 +81,24 @@ def load_burst_manifest(path) -> pd.DataFrame:
     """Load and validate a burst-analysis CSV manifest.
 
     Args:
-        path (str or pathlib.Path): Path to the CSV manifest.
+        path (str or pathlib.Path): CSV manifest path.
 
     Returns:
-        pandas.DataFrame: Normalized manifest with validated trigger names,
-            optional data directories, and optional source coordinates.
-            Additional columns are preserved for downstream analysis steps.
+        (:class:`~pandas.DataFrame`): Normalized manifest. Trigger identifiers
+            retain leading zeros, EventMET is numeric, and a trailing asterisk
+            in EventMET is recorded as a saturation flag.
 
     Raises:
-        FileNotFoundError: If the manifest file does not exist.
-        ValueError: If the manifest is empty, lacks a trigger column, or
-            contains invalid required or optional values.
+        FileNotFoundError: If the manifest does not exist.
+        ValueError: If the manifest is empty, neither identifier column is
+            present, a row lacks both identifiers, or supplied MET/coordinate
+            values cannot be converted to numbers.
 
-    Notes:
-        Supported aliases are normalized through ``COLUMN_ALIASES``. Columns
-        not listed there are retained unchanged after basic name normalization,
-        allowing downstream batch code to consume additional per-event fields.
+    Note:
+        Each row must identify an event by a trigger name or EventMET.
+        Known column aliases are normalized, while additional columns are
+        retained for downstream use. Optional RA and Dec values are converted
+        to numeric values; coordinate bounds are not checked here.
     """
 
     path = Path(path)

@@ -28,6 +28,13 @@ def inventory_detectors(burst_dir: Path) -> dict[str, GbmDetectorFiles]:
 
     Time-dependent RSP2 is preferred to RSP; CTIME responses are never
     substituted for CSPEC/TTE spectral analysis. A response may be unavailable.
+
+    Args:
+        burst_dir (pathlib.Path): Directory containing local GBM files.
+
+    Returns:
+        (dict[str, GbmDetectorFiles]): Detector products keyed by detector
+            name. Only detectors with TTE files are included.
     """
     burst_dir = Path(burst_dir)
     detector_re = re.compile(r"_(n[0-9]|na|nb|b0|b1)_", re.IGNORECASE)

@@ -10,6 +10,18 @@ _ADAPTER_MODULES = {
 
 
 def get_adapter(spec):
+    """Load the mission adapter for a detector specification.
+
+    Args:
+        spec (:class:`~mural.detectors.DetectorSpec`): Detector specification.
+
+    Returns:
+        (types.ModuleType): Registered mission adapter module.
+
+    Raises:
+        NotImplementedError: If no adapter is registered for the mission and instrument.
+    """
+
     key = (spec.mission, spec.instrument)
     module = _ADAPTER_MODULES.get(key)
     if module is None:
