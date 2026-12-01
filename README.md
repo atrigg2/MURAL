@@ -316,7 +316,7 @@ NaI Emax (keV) [900.0]:
 BGO Emin (keV) [200.0]:
 BGO Emax (keV) [40000.0]:
 Source window start (s) [-5.0]:
-Source window end (s) [5.0]:
+Source window end (s) [50.0]:
 Background window start (s) [-200.0]:
 Background window end (s) [50.0]:
 ```
