@@ -1,6 +1,22 @@
-# MURAL
 
-## Magnetar Unified Record of Activity and Legacy
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)"
+            srcset="assets/mural-icon-dark-transparent.png">
+    <source media="(prefers-color-scheme: light)"
+            srcset="assets/mural-icon-light-transparent.png">
+    <img alt="MURAL Logo"
+         src="assets/mural-icon-light-transparent.png"
+         width="240">
+  </picture>
+</p>
+
+<h1 align="center">MURAL</h1>
+
+<p align="center">
+  <strong>Magnetar Unified Record of Activity and Legacy</strong>
+</p>
+
 
 MURAL is a Python analysis framework for building catalogs of, and analyzing,
 bursts from magnetars/soft gamma repeaters (SGRs) and other high-energy
