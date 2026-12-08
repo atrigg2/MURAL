@@ -7,7 +7,7 @@
             srcset="assets/mural-icon-light-transparent.png">
     <img alt="MURAL Logo"
          src="assets/mural-icon-light-transparent.png"
-         width="240">
+         width="500">
   </picture>
 </p>
 
