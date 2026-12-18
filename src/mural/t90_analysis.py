@@ -1,21 +1,21 @@
-"""GBM T50/T90 from signed cumulative counts with analytic uncertainties.
+"""Calculate T50, T90, and T100 durations from fine-bin light curves.
 
-Bayesian Blocks define the fixed interval; detector-resolved fine bins and
-GDT background predictions define the direct signed cumulative curve.
-Fractional times use the first upward threshold contact, interpolated within
-the fine bin. Later crossings are not examined in this baseline implementation.
+This module uses Bayesian Blocks to define the detected burst interval, then
+measures cumulative-count duration quantities from the original fine
+light-curve bins within that interval. T50 and T90 are determined from the
+25--75% and 5--95% cumulative-count crossings, respectively, while T100 spans the
+exact interior Bayesian-Blocks interval.
 
-First-order covariance propagation includes Poisson counting variance and
-background-fit covariance. Default: one coherent uncertainty mode per detector
-using GDT marginal rate errors; this is an approximation, not the true fit
-covariance. An upstream covariance-factor provider can replace it. No Monte
-Carlo, isotonic projection, or arbitrary error floors. All errors are conditional
-on fixed BB boundaries, measured exposures and the chosen background model.
+T50 and T90 share an anchored isotonic CDF of detector-resolved signed net
+counts; T100 is the exact interior Bayesian-Blocks interval. T50/T90 report
+fast, approximate counting-only FRMS uncertainties conditional on the fitted
+background and fixed Bayesian-Blocks interval. These errors are not calibrated
+and do not include background-fit, BB-boundary, or isotonic-projection uncertainty.
 """
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Dict
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -30,14 +30,39 @@ from .config_loader import (
 
 @dataclass
 class DurationResult:
-    """Nominal measurement and first-order conditional uncertainty.
 
-    duration_err/t_lo_err/t_hi_err: propagated standard deviations, NaN if
-    unavailable. ci fields are nominal +/- one standard deviation, NOT
-    calibrated confidence limits. selected_errors are counting-only sqrt(N).
-    background_count_errors are marginal fitted-background count errors.
-    cdf_lower/upper are pointwise linearized bands, not simultaneous intervals.
+    """Store duration measurements and cumulative-count diagnostics.
+
+    Attributes:
+        mode (str): Duration mode, such as ``"t50"``, ``"t90"``, or ``"t100"``.
+        duration (float): Measured duration in seconds.
+        duration_err (float): Approximate counting-only FRMS duration error
+            in seconds; NaN if censored or unavailable, including for T100.
+        frac_lo (float): Lower cumulative-count fraction defining the duration.
+        frac_hi (float): Upper cumulative-count fraction defining the duration.
+        t_lo (float): Lower fractional crossing (T50/T90) or interior BB
+            start (T100), in trigger-relative seconds.
+        t_hi (float): Upper fractional crossing (T50/T90) or interior BB
+            stop (T100), in trigger-relative seconds.
+        t_lo_err (float): Approximate FRMS lower-crossing error in seconds.
+        t_hi_err (float): Approximate FRMS upper-crossing error in seconds.
+            Both crossing errors are NaN when unavailable.
+        burst_tstart (float): Interior BB start, in trigger-relative seconds.
+        burst_tstop (float): Interior BB stop, in trigger-relative seconds.
+        selected_edges (np.ndarray): Fine-bin edges in trigger-relative seconds, including
+            partial endpoint bins where required.
+        selected_counts (np.ndarray): Isotonic-projected net counts for T50/T90; observed
+            counts for T100.
+        selected_errors (np.ndarray): Square roots of observed counts, not uncertainties
+            propagated through background subtraction or isotonic projection.
+        cdf_edges (np.ndarray): Cumulative-count fractions evaluated at selected bin edges.
+        cdf_upper (np.ndarray): Upper approximate counting-only FRMS curve, or NaNs.
+        cdf_lower (np.ndarray): Lower approximate counting-only FRMS curve, or NaNs.
+        quality (dict): Estimator, counting-only signal and shape diagnostics,
+            BB provenance and uncertainty method/status. Review flags are not
+            calibrated detection or acceptance thresholds.
     """
+
     mode: str
     duration: float
     duration_err: float
@@ -56,196 +81,118 @@ class DurationResult:
     cdf_upper: np.ndarray
     cdf_lower: np.ndarray
     quality: dict = field(default_factory=dict)
-    observed_counts: np.ndarray = field(default_factory=lambda: np.empty(0))
-    background_counts: np.ndarray = field(default_factory=lambda: np.empty(0))
-    background_count_errors: np.ndarray = field(default_factory=lambda: np.empty(0))
-    duration_ci_lower: float = float("nan")
-    duration_ci_upper: float = float("nan")
-    duration_err_minus: float = float("nan")
-    duration_err_plus: float = float("nan")
-    t_lo_ci_lower: float = float("nan")
-    t_lo_ci_upper: float = float("nan")
-    t_hi_ci_lower: float = float("nan")
-    t_hi_ci_upper: float = float("nan")
-    duration_counting_err: float = float("nan")
-    duration_background_err: float = float("nan")
-    crossing_covariance: float = float("nan")
-    cdf_sigma: np.ndarray = field(default_factory=lambda: np.empty(0))
 
 
+def _crossing_time(fvals, edges, level):
 
-FRACTIONS = (0.05, 0.25, 0.75, 0.95)
-MODE_COLUMNS = {"t50": (1, 2), "t90": (0, 3)}
+    """Interpolate the time at which a cumulative fraction reaches a level.
 
+    Args:
+        fvals: Monotonic cumulative-fraction values evaluated at bin edges.
+        edges: Time-bin edges corresponding to the cumulative fractions.
+        level (float): Target cumulative fraction.
 
-def _first_crossing(cumulative_fraction, edges, level):
-    """First upward contact with level; ignore all later contacts.
-
-    Return (time, bin index, fractional position within bin). The signed
-    cumulative fraction need not be monotonic; do not use searchsorted or
-    np.interp on it. Linear interpolation assumes a constant net rate only
-    within the crossing fine bin, not across an entire Bayesian Block.
+    Returns:
+        float: Interpolated crossing time in seconds.
     """
-    f = np.asarray(cumulative_fraction, dtype=float)
-    edges = np.asarray(edges, dtype=float)
-    if f.shape != edges.shape or f.ndim != 1 or f.size < 2:
-        raise ValueError("Invalid CDF/time grid")
-    hits = np.flatnonzero(f[1:] >= level)
-    if not hits.size:
-        raise RuntimeError("No fractional crossing found")
-    j = int(hits[0])
-    alpha = float((level - f[j]) / (f[j+1] - f[j]))
-    time = float(edges[j] + alpha * (edges[j+1] - edges[j]))
-    return time, j, alpha
+
+    idx = np.searchsorted(fvals, level)
+    idx = np.clip(idx, 1, len(fvals) - 1)
+
+    f0, f1 = fvals[idx - 1], fvals[idx]
+    t0, t1 = edges[idx - 1], edges[idx]
+
+    if f1 == f0:
+        return 0.5 * (t0 + t1)
+
+    return t0 + (level - f0) * (t1 - t0) / (f1 - f0)
 
 
-def _signed_cdf(signed):
-    """Keep every signed net count; normalize only if signed total is positive."""
-    signed = np.asarray(signed, dtype=float)
-    if signed.ndim != 1 or not signed.size or not np.all(np.isfinite(signed)):
-        raise ValueError("Invalid signed counts")
-    raw = np.r_[0.0, np.cumsum(signed)]
-    total = float(raw[-1])
-    if not np.isfinite(total) or total <= 0:
-        raise RuntimeError("Nonpositive signed net total: duration unavailable")
-    return raw / total, total
+def _fast_duration_frms_uncertainty(
+    cdf_edges, selected_edges, observed_counts, signed_net_total,
+    frac_lo, frac_hi,
+):
+    """Approximate fixed-interval crossing errors using TOTVAR FRMS.
 
+    Apply the counting-only fractional RMS band to the existing anchored
+    isotonic, background-subtracted CDF; do not recompute its central crossings.
+    For detector-resolved observed Poisson counts, sigma_total=sqrt(sum(Nobs))
+    and FRMS=sigma_total / signed_net_total. Background predictions and the BB
+    selection are held fixed. This is an inexpensive *approximation*, not a
+    calibrated one-sigma interval or propagation through isotonic projection.
 
-def _measure_crossings(cdf, edges):
-    return [_first_crossing(cdf, edges, p) for p in FRACTIONS]
-
-
-def _validate_counts(observed, background, edges):
-    n, b, e = (np.asarray(x, dtype=float) for x in (observed, background, edges))
-    if (n.ndim != 1 or not n.size or b.shape != n.shape or
-            e.shape != (n.size + 1,) or not np.all(np.isfinite(e)) or
-            not np.all(np.diff(e) > 0) or not np.all(np.isfinite(n)) or
-            not np.all(np.isfinite(b)) or np.any(n < 0) or np.any(b < 0)):
-        raise ValueError("Invalid duration count arrays or grid")
-    return n, b, e
-
-
-def _background_covariance_factor(products, edges, provider=None):
-    """Return L such that Cov(background counts) = L @ L.T.
-
-    Default: one column of marginal count errors per detector. Assumes
-    perfectly positive temporal correlation within each detector and independent
-    detectors; interpolated marginal errors and energy integration are inherited
-    from GDT. This is NOT necessarily conservative for duration errors.
-    A provider(edges, products) may supply the true JOINT factor on the summed
-    count grid, including any cross-detector covariance. Columns are independent
-    unit-variance modes. No dense time-by-time covariance is needed.
+    If a shifted CDF would make either fractional crossing fall outside the BB
+    interval, mark the uncertainty unavailable rather than extrapolating past
+    observed time bins or reporting a misleading zero-length bound.
     """
-    if provider is None:
-        factor = np.column_stack([v["background_count_errors"]
-                                  for v in products.values()])
-    else:
-        if not callable(provider):
-            raise TypeError("background_covariance_factor must be callable")
-        factor = np.asarray(provider(edges, products), dtype=float)
-    if (factor.ndim != 2 or factor.shape[0] != len(edges)-1 or
-            not np.all(np.isfinite(factor))):
-        raise ValueError("Invalid background covariance factor (need bins x modes)")
-    return factor
+    cdf = np.asarray(cdf_edges, dtype=float)
+    edges = np.asarray(selected_edges, dtype=float)
+    observed = np.asarray(observed_counts, dtype=float)
+    if (
+        observed.ndim != 1 or observed.size == 0
+        or edges.shape != (observed.size + 1,)
+        or cdf.shape != edges.shape
+        or not np.all(np.isfinite(cdf))
+        or not np.all(np.isfinite(edges))
+        or not np.all(np.isfinite(observed))
+        or not np.all(np.diff(edges) > 0)
+        or np.any(np.diff(cdf) < -1e-9)
+        or np.any(observed < 0)
+        or not np.isclose(cdf[0], 0.0, atol=1e-9)
+        or not np.isclose(cdf[-1], 1.0, atol=1e-9)
+        or not (0.0 < frac_lo < frac_hi < 1.0)
+        or not np.isfinite(signed_net_total)
+        or signed_net_total <= 0
+    ):
+        raise ValueError("Invalid CDF, observed counts, or duration fractions")
 
+    frms = float(np.sqrt(np.sum(observed)) / signed_net_total)
+    result = {
+        "frms": frms,
+        "status": "valid",
+        "cdf_upper": np.full_like(cdf, np.nan),
+        "cdf_lower": np.full_like(cdf, np.nan),
+        "t_lo_u": float("nan"),
+        "t_lo_l": float("nan"),
+        "t_hi_u": float("nan"),
+        "t_hi_l": float("nan"),
+        "t_lo_err": float("nan"),
+        "t_hi_err": float("nan"),
+        "duration_err": float("nan"),
+    }
+    # With an upper CDF shifted above frac_lo at the first edge (or a lower
+    # CDF below frac_hi at the final edge), a crossing is censored by the
+    # selected BB interval. Do not let _crossing_time extrapolate outside it.
+    if not np.isfinite(frms) or frms >= min(frac_lo, 1.0 - frac_hi):
+        result["status"] = "censored_at_bb_interval"
+        return result
 
-def _crossing_gradient(cdf, edges, total, level, crossing=None):
-    """Local derivative of the selected first contact w.r.t. signed counts.
-
-    At a crossing in bin j with partial fraction alpha, the equation
-    sum(w_i S_i) = p sum(S_i) has weights 1 before j, alpha in j, 0 after j.
-    Implicit differentiation gives dt/dS_i = (p-w_i)/signed_rate_j.
-    At an exact vertex with unequal adjacent positive rates use the average
-    of the one-sided derivatives and flag the approximation. At a plateau
-    or tangency the local derivative is not defined; return unavailable.
-    Later threshold contacts and changes of crossing branch are not modeled.
-    """
-    f = np.asarray(cdf, dtype=float)
-    n = len(edges)-1
-    time, j, alpha = (_first_crossing(f, edges, level)
-                      if crossing is None else crossing)
-
-    def in_bin(k, fraction):
-        rate = total * (f[k+1]-f[k]) / (edges[k+1]-edges[k])
-        if not np.isfinite(rate) or rate <= 0:
-            return None
-        w = np.zeros(n)
-        w[:k] = 1.
-        w[k] = fraction
-        return (level-w)/rate
-
-    g = in_bin(j, alpha)
-    if g is None:
-        return None, ["zero_crossing_slope"], []
-    flags = []
-    # Only inspect the immediately adjacent segment at an exact vertex.
-    if f[j+1] == level:
-        if j+1 >= n or f[j+2] <= level:
-            return None, ["threshold_plateau_or_tangency"], []
-        right = in_bin(j+1, 0.)
-        if right is None:
-            return None, ["zero_crossing_slope"], []
-        if not np.allclose(g, right, rtol=1e-8, atol=0):
-            flags.append("exact_vertex_mean_one_sided_gradient")
-        g = (g+right)/2
-        return g, flags, [(time, float(edges[j]), float(edges[j+2]), g)]
-    return g, flags, [(time, float(edges[j]), float(edges[j+1]), g)]
-
-
-def _analytic_uncertainty(observed, cdf, edges, total, factor, details=None):
-    """Linearized covariance of normalized signed cumulative counts and times.
-
-    V = diag(observed) + L L^T, assuming independent off-burst fit and on-burst
-    counts. Poisson variance uses the observed-count plug-in (zero bins have
-    zero plug-in variance). For gradients g,h, Cov = g^T V h. Prefix sums give
-    the pointwise CDF variance in O(n * modes), without building V.
-    """
-    n = np.asarray(observed, dtype=float)
-    f = np.asarray(cdf, dtype=float)
-    l = np.asarray(factor, dtype=float)
-    root_n = np.sqrt(n)
-    prefix = np.r_[0., np.cumsum(n)]
-    count_var = ((1-f)**2*prefix + f**2*(prefix[-1]-prefix))/total**2
-    bg_var = np.zeros_like(f)
-    # Process one covariance mode at a time to limit peak memory.
-    for column in l.T:
-        q = np.r_[0., np.cumsum(column)]
-        bg_var += ((q-f*q[-1])/total)**2
-    sigma = np.sqrt(np.maximum(count_var+bg_var, 0.))
-    sigma[[0,-1]] = 0.
-    def components(g):
-        return g*root_n, g@l
-    def variances(g):
-        c, b = components(g)
-        return float(c@c), float(b@b)
-    def covariance(g,h):
-        c,b = components(g)
-        d,e = components(h)
-        return float(c@d+b@e)
-    crossing = {}
-    if details is None:
-        details = _measure_crossings(f, edges)
-    for p, selected in zip(FRACTIONS, details):
-        g, flags, segments = _crossing_gradient(f, edges, total, p, selected)
-        if g is not None:
-            for t, lo, hi, local_g in segments:
-                err = np.sqrt(sum(variances(local_g)))
-                if err > min(t-lo, hi-t):
-                    flags.append("local_error_reaches_segment_edge")
-                    break
-        crossing[p] = (g, sorted(set(flags)))
-    total_variance = float(n.sum()+np.sum(l.sum(axis=0)**2))
-    return dict(cdf_sigma=sigma, total_variance=total_variance,
-                crossing=crossing, variances=variances, covariance=covariance)
+    upper = np.clip(cdf + frms, 0.0, 1.0)
+    lower = np.clip(cdf - frms, 0.0, 1.0)
+    lo_u = float(_crossing_time(upper, edges, frac_lo))
+    lo_l = float(_crossing_time(lower, edges, frac_lo))
+    hi_u = float(_crossing_time(upper, edges, frac_hi))
+    hi_l = float(_crossing_time(lower, edges, frac_hi))
+    lo_err = 0.5 * abs(lo_u - lo_l)
+    hi_err = 0.5 * abs(hi_u - hi_l)
+    duration_err = float(np.hypot(lo_err, hi_err))
+    if not np.isfinite(duration_err):
+        result["status"] = "nonfinite_crossing_error"
+        return result
+    result.update(
+        cdf_upper=upper, cdf_lower=lower,
+        t_lo_u=lo_u, t_lo_l=lo_l, t_hi_u=hi_u, t_hi_l=hi_l,
+        t_lo_err=lo_err, t_hi_err=hi_err, duration_err=duration_err,
+    )
+    return result
 
 
 def _background_counts_on_bins(
-    background, emin, emax, bin_lo, bin_hi, bin_exposure, with_errors=False
+    background, emin, emax, bin_lo, bin_hi, bin_exposure
 ):
     """Estimate background counts in specified fine time bins.
 
     Args:
-        with_errors (bool): Also return interpolated marginal count errors.
         background (:class:`~gdt.core.background.primitives.BackgroundRates`):
             Detector-specific fitted background.
         emin (float): Lower energy bound in keV.
@@ -255,7 +202,7 @@ def _background_counts_on_bins(
         bin_exposure (np.ndarray): Effective detector exposure per bin in seconds.
 
     Returns:
-        Counts, or (counts, marginal errors) if with_errors is True.
+        (np.ndarray): Interpolated background rates multiplied by bin exposure.
 
     Raises:
         ValueError: If bin dimensions, rates, or exposures are invalid, or if
@@ -306,21 +253,10 @@ def _background_counts_on_bins(
 
     fine_rates = np.interp(fine_times, model_times, model_rates)
 
-    counts = fine_rates * bin_exposure
-    if not with_errors:
-        return counts
-    model_sigma = np.asarray(integrated.rate_uncertainty, dtype=float).reshape(-1)
-    if (model_sigma.shape != model_rates.shape or
-            not np.all(np.isfinite(model_sigma)) or np.any(model_sigma < 0)):
-        raise ValueError("Invalid GDT background rate uncertainties")
-    # Interpolating marginal standard deviations assumes local coherence.
-    # The exact covariance of interpolated predictions is not available here.
-    sigma = np.interp(fine_times, model_times, model_sigma) * bin_exposure
-    return counts, sigma
+    return fine_rates * bin_exposure
 
 
-def _duration_detector_counts(session, selected_edges, with_background=True,
-                              return_details=False):
+def _duration_detector_counts(session, selected_edges, with_background=True):
     """Sum timing-detector counts and predicted background on a common grid.
 
     GDT supplies counts from energy-selected source TTE and exposure from
@@ -332,13 +268,10 @@ def _duration_detector_counts(session, selected_edges, with_background=True,
             detector backgrounds.
         selected_edges: Strictly increasing trigger-relative time edges in s.
         with_background (bool): Evaluate fitted background counts if True.
-        return_details (bool): Also return per-detector counts, exposure and
-            background marginal errors when applicable.
 
     Returns:
         tuple: Observed counts and predicted background counts per time bin;
-            the latter is zero when background evaluation is disabled. A third
-            detector-product dictionary is returned if return_details=True.
+            the latter is zero when background evaluation is disabled.
     """
     from gdt.core.binning.unbinned import bin_by_edges
 
@@ -353,7 +286,6 @@ def _duration_detector_counts(session, selected_edges, with_background=True,
 
     observed = np.zeros(edges.size - 1, dtype=float)
     predicted_background = np.zeros_like(observed)
-    products = {}
     models = session["bkgd_fit"].detector_backgrounds if with_background else None
 
     for prepared in timing_detectors:
@@ -416,31 +348,182 @@ def _duration_detector_counts(session, selected_edges, with_background=True,
                 f"{detector}: invalid individual-detector exposure or counts; "
                 "inspect the affected bins instead of discarding them"
             )
-        if detector in products:
-            raise RuntimeError(f"Duplicate timing detector: {detector}")
         observed += counts
-        item = {"observed_counts": counts, "exposure": exposure,
-                "energy_range": tuple(prepared.spec.energy_range)}
-        products[detector] = item
 
         if with_background:
             if detector not in models:
                 raise RuntimeError(f"No background model for NaI {detector}")
-            prediction = _background_counts_on_bins(
+            predicted_background += _background_counts_on_bins(
                 models[detector], *prepared.spec.energy_range,
-                lo, hi, exposure, with_errors=return_details,
+                lo, hi, exposure,
             )
-            if return_details:
-                b, sigma = prediction
-                item["background_counts"] = b
-                item["background_count_errors"] = sigma
-            else:
-                b = prediction
-            predicted_background += b
 
-    if return_details:
-        return observed, predicted_background, products
     return observed, predicted_background
+
+
+def _pava_duration_cumulative(y):
+    """Equal-weight least-squares nondecreasing projection (PAVA)."""
+    y = np.asarray(y, dtype=float)
+    if y.ndim != 1 or not np.all(np.isfinite(y)):
+        raise ValueError("Nonfinite or incorrectly shaped cumulative counts")
+    blocks = []
+    for value in y:
+        blocks.append([float(value), 1])
+        while (
+            len(blocks) > 1
+            and blocks[-2][0] / blocks[-2][1]
+            > blocks[-1][0] / blocks[-1][1]
+        ):
+            total, count = blocks.pop()
+            blocks[-1][0] += total
+            blocks[-1][1] += count
+    result = np.empty(len(y), dtype=float)
+    index = 0
+    for total, count in blocks:
+        result[index:index + count] = total / count
+        index += count
+    return result
+
+
+def _anchored_isotonic_duration_cumulative(signed_counts):
+    """Project cumulative signed counts, fixing endpoints to 0 and net total."""
+    signed = np.asarray(signed_counts, dtype=float)
+    if signed.ndim != 1 or signed.size == 0 or not np.all(np.isfinite(signed)):
+        raise ValueError("Invalid duration signed count array")
+    raw = np.r_[0.0, np.cumsum(signed)]
+    total = float(raw[-1])
+    if total <= 0:
+        raise RuntimeError(
+            "isotonic_duration_nonpositive_signed_total: "
+            f"signed total={total:.6f} counts"
+        )
+    projected = np.empty_like(raw)
+    projected[0] = 0.0
+    projected[-1] = total
+    if signed.size > 1:
+        projected[1:-1] = np.clip(
+            _pava_duration_cumulative(raw[1:-1]), 0.0, total
+        )
+    if np.any(np.diff(projected) < -1e-8):
+        raise RuntimeError("Isotonic duration CDF is not monotonic")
+    return raw, projected
+
+
+def _isotonic_duration_threshold(projected, edges, fraction):
+    """Return first rising fractional crossing and exact-threshold plateau (ms)."""
+    projected = np.asarray(projected, dtype=float)
+    edges = np.asarray(edges, dtype=float)
+    if (
+        projected.shape != edges.shape or edges.size < 2
+        or not np.all(np.diff(edges) > 0)
+    ):
+        raise ValueError("Isotonic duration edges are invalid")
+    target = float(fraction) * projected[-1]
+    i = int(np.searchsorted(projected, target, side="left"))
+    if not (0 < i < len(projected)) or projected[i] <= projected[i - 1]:
+        raise RuntimeError("Isotonic duration threshold has no rising crossing")
+    lo, hi = projected[i - 1], projected[i]
+    t = float(
+        edges[i - 1] + (target - lo) / (hi - lo)
+        * (edges[i] - edges[i - 1])
+    )
+    right = i
+    tol = 1e-12 * max(1.0, abs(projected[-1]))
+    if abs(hi - target) <= tol:
+        while (
+            right + 1 < len(projected)
+            and abs(projected[right + 1] - target) <= tol
+        ):
+            right += 1
+    plateau_ms = float((edges[right] - edges[i]) * 1000.0)
+    return t, plateau_ms
+
+
+def _isotonic_background_subtracted_cdf(
+    observed_counts, background_counts, edges, frac_lo, frac_hi
+):
+    """Return anchored isotonic counts, CDF, boundaries, and quality diagnostics.
+
+    Background-subtracted cumulative counts use the EXACT equal-weight,
+    endpoint-anchored isotonic method validated in the independent sample.
+    No signed negative fluctuations are clipped before forming the cumulative
+    counts. The projected bin counts are nonnegative solely as a consequence of
+    the cumulative monotonic projection. The signed TOTAL is preserved.
+
+    Z = net/sqrt(observed) is counting-only, ignoring background-fit uncertainty.
+    Z and projection flags are not hard scientific detection thresholds.
+    """
+    observed = np.asarray(observed_counts, dtype=float).reshape(-1)
+    background = np.asarray(background_counts, dtype=float).reshape(-1)
+    edges = np.asarray(edges, dtype=float)
+    if (
+        observed.size == 0 or observed.shape != background.shape
+        or edges.shape != (observed.size + 1,)
+        or not np.all(np.diff(edges) > 0)
+        or not np.all(np.isfinite(observed))
+        or not np.all(np.isfinite(background))
+        or np.any(observed < 0) or np.any(background < 0)
+    ):
+        raise ValueError("Invalid aligned observed/background duration bins")
+    signed = observed - background
+    raw, projected = _anchored_isotonic_duration_cumulative(signed)
+    total = float(projected[-1])
+    cdf_edges = projected / total
+    counts = np.diff(projected)
+    if not np.all(np.isfinite(counts)) or np.any(counts < -1e-8):
+        raise RuntimeError("Invalid projected isotonic duration bin counts")
+    counts = np.maximum(counts, 0.0)  # roundoff only, not raw signed clipping
+    t_lo, plateau_lo = _isotonic_duration_threshold(projected, edges, frac_lo)
+    t_hi, plateau_hi = _isotonic_duration_threshold(projected, edges, frac_hi)
+    total_observed = float(observed.sum())
+    total_background = float(background.sum())
+    count_scale = float(np.sqrt(total_observed))
+    counting_z = total / count_scale if count_scale > 0 else float("nan")
+    max_projection_counts = float(np.max(np.abs(projected - raw)))
+    projection_fraction = max_projection_counts / total
+    projection_sigma = (
+        max_projection_counts / count_scale if count_scale > 0 else float("nan")
+    )
+    # Match the independently audited review criterion. Plateau width is
+    # recorded separately, not silently promoted to a calibrated rejection.
+    review = (projection_fraction > 0.10 or projection_sigma > 2.0)
+    if counting_z < 3.0:
+        quality_class = "low_signal_lt3"
+    elif counting_z < 5.0:
+        quality_class = "marginal_signal_3to5"
+    else:
+        quality_class = (
+            "high_signal_shape_review" if review
+            else "high_signal_shape_stable"
+        )
+    raw_cdf = raw / total
+    crossing_counts = []
+    for level in (frac_lo, frac_hi):
+        crossing_counts.append(int(np.count_nonzero(
+            (raw_cdf[:-1] < level) & (raw_cdf[1:] >= level)
+        )))
+    quality = {
+        "quality_class": quality_class,
+        "counting_only_z": float(counting_z),
+        "counting_only_z_ignores_background_fit_uncertainty": True,
+        "observed_total": total_observed,
+        "fitted_background_total": total_background,
+        "signed_net_total": total,
+        "negative_signed_bins": int(np.count_nonzero(signed < 0)),
+        "signed_crossings_lo": crossing_counts[0],
+        "signed_crossings_hi": crossing_counts[1],
+        "max_cdf_projection_change": float(projection_fraction),
+        "projection_in_counting_sigmas": float(projection_sigma),
+        "review_projection_gt_0p1": bool(projection_fraction > 0.10),
+        "review_projection_gt_2_counting_sigmas": bool(projection_sigma > 2.0),
+        "isotonic_plateau_lo_ms": float(plateau_lo),
+        "isotonic_plateau_hi_ms": float(plateau_hi),
+        "review_threshold_plateau": bool(plateau_lo > 0 or plateau_hi > 0),
+        "resolution_limited_one_bin": bool(observed.size == 1),
+        "frac_lo": float(frac_lo),
+        "frac_hi": float(frac_hi),
+    }
+    return counts, cdf_edges, t_lo, t_hi, quality
 
 
 def _duration_grid_from_bb_interval(tstart, tstop, dt):
@@ -491,239 +574,339 @@ def _mode_config(mode: str) -> Dict[str, float]:
         raise ValueError("mode must be one of: 't50', 't90', 't100'")
 
 
-def _plot_duration_cdf(result, burst_dir):
-    """Plot signed cumulative fractions and pointwise analytical bands."""
-    r = result
-    fig, ax = plt.subplots(figsize=(7, 5))
-    ax.plot(r.selected_edges, r.cdf_edges, color="k", lw=1.8,
-            label="Signed cumulative net counts" if r.mode != "t100" else "Observed counts")
-    if np.all(np.isfinite(r.cdf_lower)) and np.all(np.isfinite(r.cdf_upper)):
-        ax.fill_between(r.selected_edges, r.cdf_lower, r.cdf_upper,
-                        color="gray", alpha=.28, label="Linearized ±1 SD (pointwise)")
-    for p, t, lo, hi, color in (
-        (r.frac_lo, r.t_lo, r.t_lo_ci_lower, r.t_lo_ci_upper, "C0"),
-        (r.frac_hi, r.t_hi, r.t_hi_ci_lower, r.t_hi_ci_upper, "C1"),
-    ):
-        ax.axhline(p, color=color, ls=":", alpha=.6)
-        ax.axvline(t, color=color, ls="--", label=f"{p:.0%} boundary")
-        if np.isfinite(lo) and np.isfinite(hi):
-            ax.axvspan(lo, hi, color=color, alpha=.13)
-    ax.set(xlabel="Time relative to trigger (s)", ylabel="Cumulative fraction",
-           xlim=(r.selected_edges[0], r.selected_edges[-1]), title=r.mode.upper())
-    text = f"Nominal {r.mode.upper()} = {r.duration:.6g} s"
-    if np.isfinite(r.duration_ci_lower):
-        text += f"\nAnalytic SD: {r.duration_err:.6g} s"
-    text += f"\n{r.quality['duration_uncertainty_status']}"
-    ax.plot([], [], " ", label=text)
-    ax.legend(fontsize=8)
+def _plot_duration_cdf(
+    selected_edges,
+    cdf_edges,
+    cdf_upper,
+    cdf_lower,
+    frac_lo,
+    frac_hi,
+    t_lo,
+    t_hi,
+    t_lo_l,
+    t_lo_u,
+    t_hi_l,
+    t_hi_u,
+    duration_label,
+    duration,
+    duration_err,
+    burst_dir=None,
+    mode=None,
+):
+
+    """Plot the cumulative-count duration measurement and uncertainty.
+
+    Args:
+        selected_edges: Fine-bin time edges used for the duration analysis.
+        cdf_edges: Cumulative-count fractions at the selected bin edges.
+        cdf_upper: Upper statistical cumulative-fraction curve.
+        cdf_lower: Lower statistical cumulative-fraction curve.
+        frac_lo (float): Lower cumulative fraction defining the duration.
+        frac_hi (float): Upper cumulative fraction defining the duration.
+        t_lo (float): Lower duration crossing time in seconds.
+        t_hi (float): Upper duration crossing time in seconds.
+        t_lo_l (float): Lower bound on the lower crossing time.
+        t_lo_u (float): Upper bound on the lower crossing time.
+        t_hi_l (float): Lower bound on the upper crossing time.
+        t_hi_u (float): Upper bound on the upper crossing time.
+        duration_label (str): Display label such as ``"T50"`` or ``"T90"``.
+        duration (float): Measured duration in seconds.
+        duration_err (float): Approximate counting-only FRMS duration error
+            in seconds, or NaN when not available.
+        burst_dir (str or pathlib.Path, optional): Burst-data directory used
+            to determine the plot output location.
+        mode (str, optional): Duration mode used in the output filename.
+    """
+
+    plt.figure(figsize=(5, 5))
+
+    plt.step(selected_edges, cdf_edges, where="post", color="k", lw=2, label="CDF")
+
+    # Display the approximate counting-only FRMS bounds when available.
+    # They do not include uncertainty in the fitted background or BB edges.
+    has_uncertainty = (
+        np.isfinite(duration_err)
+        and np.all(np.isfinite(cdf_lower))
+        and np.all(np.isfinite(cdf_upper))
+    )
+
+    if has_uncertainty:
+        plt.fill_between(
+            selected_edges,
+            cdf_lower,
+            cdf_upper,
+            step="post",
+            color="gray",
+            alpha=0.35,
+            label="Approx. counting-only FRMS",
+        )
+
+    # Mark the cumulative-count fractions defining the duration and their
+    # corresponding crossing times.
+    plt.axhline(frac_lo, color="C0", ls="--", alpha=0.6)
+    plt.axhline(frac_hi, color="C1", ls="--", alpha=0.6)
+
+    plt.axvline(
+        t_lo,
+        color="C0",
+        ls="--",
+        label=f"{int(frac_lo * 100)}% crossing",
+    )
+    plt.axvline(
+        t_hi,
+        color="C1",
+        ls="--",
+        label=f"{int(frac_hi * 100)}% crossing",
+    )
+
+    # Show crossing-time uncertainty intervals only when the statistical
+    # uncertainty calculation has produced valid bounds.
+    if has_uncertainty:
+        plt.axvspan(t_lo_l, t_lo_u, color="C0", alpha=0.15)
+        plt.axvspan(t_hi_l, t_hi_u, color="C1", alpha=0.15)
+
+    # Label the estimate as approximate rather than a calibrated 1-sigma band.
+    if has_uncertainty:
+        duration_text = (
+            f"{duration_label} = {duration:.6f} ± {duration_err:.6f} s (approx.)"
+        )
+    else:
+        duration_text = (
+            f"{duration_label} = {duration:.6f} s "
+            "(uncertainty not estimated)"
+        )
+
+    plt.plot([], [], " ", label=duration_text)
+
+    plt.xlabel("Time (s)")
+    plt.ylabel("Cumulative Fraction")
+    plt.ylim(0.0, 1.02)
+    plt.xlim(selected_edges[0], selected_edges[-1])
+    plt.legend()
+    plt.title(f"{duration_label} CDF")
+
+    fig = plt.gcf()
     fig.tight_layout()
-    root = burst_output_dir_from_data_dir(Path(burst_dir))
-    outdir = root / "duration_plots"
-    outdir.mkdir(parents=True, exist_ok=True)
-    path = outdir / f"{root.name}_{r.mode}.png"
-    fig.savefig(path, dpi=300)
+
+    if burst_dir is not None and mode is not None:
+        burst_dir = Path(burst_dir)
+        burst_root = burst_output_dir_from_data_dir(burst_dir)
+        burst_name = burst_root.name
+
+        outdir = burst_root / "duration_plots"
+        outdir.mkdir(parents=True, exist_ok=True)
+
+        outfile = outdir / f"{burst_name}_{mode}.png"
+        fig.savefig(outfile, dpi=300)
+        print(f"Saved duration plot: {outfile}")
+    else:
+        print("No burst_dir/mode supplied; duration plot was not saved.")
+
     plt.close(fig)
-    print(f"Saved duration plot: {path}")
 
 
 def _save_duration_timing_config(session, result):
-    """Preserve the old YAML keys; append analytical fields and signed-count products."""
-    r = result
-    burst_dir = session["prep"].config.burst_dir
-    timing_config = load_burst_timing_config(burst_dir) or {}
-    duration = timing_config.setdefault("duration", {})
-    scalar_names = (
-        "duration", "duration_err", "frac_lo", "frac_hi", "t_lo", "t_hi",
-        "t_lo_err", "t_hi_err", "burst_tstart", "burst_tstop",
-        "duration_counting_err", "duration_background_err", "crossing_covariance",
-        "duration_ci_lower", "duration_ci_upper",
-        "duration_err_minus", "duration_err_plus", "t_lo_ci_lower",
-        "t_lo_ci_upper", "t_hi_ci_lower", "t_hi_ci_upper",
-    )
-    record = {key: float(getattr(r, key)) for key in scalar_names}
-    for key in ("selected_edges", "selected_counts", "selected_errors",
-                "observed_counts", "background_counts", "background_count_errors",
-                "cdf_sigma"):
-        record[key] = np.asarray(getattr(r, key), dtype=float).tolist()
-    record["estimator"] = r.quality["estimator"]
-    record["quality"] = dict(r.quality)
-    duration[r.mode] = record
+
+    """Save a duration result to the burst timing configuration.
+
+    Args:
+        session (dict): Shared analysis state containing the preprocessing
+            result and burst-data location.
+        result (DurationResult): Completed duration measurement to persist.
+    """
+
+    prep = session["prep"]
+    burst_dir = prep.config.burst_dir
+
+    timing_config = load_burst_timing_config(burst_dir)
+
+    if timing_config is None:
+        timing_config = {}
+
+    timing_config["duration"] = timing_config.get("duration", {})
+
+    timing_config["duration"][result.mode] = {
+        "duration": float(result.duration),
+        "duration_err": float(result.duration_err),
+        "frac_lo": float(result.frac_lo),
+        "frac_hi": float(result.frac_hi),
+        "t_lo": float(result.t_lo),
+        "t_hi": float(result.t_hi),
+        "t_lo_err": float(result.t_lo_err),
+        "t_hi_err": float(result.t_hi_err),
+        "burst_tstart": float(result.burst_tstart),
+        "burst_tstop": float(result.burst_tstop),
+        "selected_edges": [
+            round(float(x), 6)
+            for x in result.selected_edges
+        ],
+        "selected_counts": [
+            float(x)
+            for x in result.selected_counts
+        ],
+        "selected_errors": [
+            float(x)
+            for x in result.selected_errors
+        ],
+    }
+
+    timing_config["duration"][result.mode]["estimator"] = result.quality["estimator"]
+    timing_config["duration"][result.mode]["quality"] = dict(result.quality)
     save_burst_timing_config(burst_dir, timing_config)
     print(f"Saved burst timing config: {burst_timing_config_path(burst_dir)}")
 
 
-def _duration_boundaries(session):
-    prep, bb_result = session.get("prep"), session.get("bb_result")
+def run(session, mode: str = "t90") -> DurationResult:
+    """Measure duration within the interior Bayesian-Blocks interval.
+
+    T50 and T90 use the 25--75% and 5--95% crossings of the endpoint-anchored
+    isotonic background-subtracted CDF. T100 is the exact interior BB width
+    (second to penultimate edge), without background subtraction or a
+    percentile-derived duration. Native BB results use detector-resolved
+    timing streams; legacy merged-stream results retain a provenance warning.
+
+    Args:
+        session (dict): Analysis state with ``prep`` and ``bb_result``; T50
+            and T90 also require ``bkgd_fit`` with detector backgrounds.
+        mode (str, optional): ``"t50"``, ``"t90"`` (default), or ``"t100"``.
+
+    Returns:
+        (:class:`~mural.t90_analysis.DurationResult`): Duration, trigger-relative
+            crossing or boundary times,
+            fine-bin products, approximate FRMS errors when available, and
+            quality diagnostics. The CDF plot and timing YAML are saved.
+    """
+    prep = session.get("prep")
+    bb_result = session.get("bb_result")
     if prep is None or bb_result is None:
         raise ValueError("Duration requires prep and bb_result")
-    dedicated = getattr(bb_result, "duration_edges", None)
-    if dedicated is None and any(not det.spec.use_for_timing
-                                 for det in prep.prepared_detectors):
-        raise RuntimeError("Duration BB edges must use the timing-detector subset")
-    bb = np.asarray(dedicated if dedicated is not None else bb_result.edges, dtype=float)
-    if (bb.ndim != 1 or bb.size < 4 or not np.all(np.isfinite(bb)) or
-            not np.all(np.diff(bb) > 0)):
-        raise RuntimeError("Insufficient or invalid Bayesian Blocks duration edges")
-    edges = _duration_grid_from_bb_interval(bb[1], bb[-2], bb_result.dt)
-    quality = {
-        "duration_bb_uses_dedicated_nai_edges": bool(dedicated is not None),
-        "bb_timestamp_deduplication_audit_pending": getattr(
-            bb_result, "event_source", "legacy_merged") not in
-            {"nai_detector_resolved", "detector_resolved"},
-        "fine_bin_width_s": float(bb_result.dt),
-        "endpoint_partial_bins_included": True,
-        "resolution_limited_one_bin": bool(edges.size == 2),
-        "duration_uncertainty_calibrated": False,
-        "duration_uncertainty_bb_boundaries_propagated": False,
-    }
-    return bb, edges, quality
-
-
-def run_many(session, modes=("t50", "t90", "t100"), *,
-             background_covariance_factor=None, background_covariance_label=None,
-             plot=True, save=True):
-    """Measure durations and propagate first-order analytical uncertainties.
-
-    background_covariance_factor: optional callable(edges, detector_products)
-        -> L (n_bins, n_modes), in counts, satisfying Cov(B) = L @ L.T for
-        summed detector background predictions. Can also be supplied via
-        session['duration_background_covariance_factor']. Without it, GDT
-        marginal errors define one fully coherent mode per detector.
-    background_covariance_label: provenance label for the supplied factor.
-    plot/save: preserve plot and timing YAML output; no simulation files.
-    First upward contacts only; later contacts are deliberately ignored.
-    The returned standard deviations are local approximations; review flags
-    are not calibrated acceptance rules. T100 has no fixed-boundary error.
-    """
-    modes = tuple(dict.fromkeys(m.lower() for m in modes))
-    if not modes:
-        raise ValueError("At least one duration mode is required")
-    for mode in modes:
-        _mode_config(mode)
-    bb, edges, base_quality = _duration_boundaries(session)
-    need_background = any(m != "t100" for m in modes)
-    n, b, products = _duration_detector_counts(
-        session, edges, with_background=need_background, return_details=True)
-    n, b, edges = _validate_counts(n, b, edges)
-    if need_background:
-        signed = n-b
-        cdf, total = _signed_cdf(signed)
-        details = _measure_crossings(cdf, edges)
-        provider = (background_covariance_factor if background_covariance_factor is not None
-                    else session.get("duration_background_covariance_factor"))
-        factor = _background_covariance_factor(products, edges, provider)
-        sig_b = np.sqrt(np.sum(factor**2, axis=1))
-        analytic = _analytic_uncertainty(n, cdf, edges, total, factor, details)
-        bg_method = ("gdt_marginal_fully_correlated_per_detector" if provider is None
-                     else str(background_covariance_label or "user_supplied_joint_factor"))
-        z_count = total/np.sqrt(n.sum())
-        z_total = total/np.sqrt(analytic["total_variance"])
-    results = {}
-    nan = float("nan")
-    for mode in modes:
-        cfg = _mode_config(mode)
-        lo, hi = cfg["frac_lo"], cfg["frac_hi"]
-        quality = dict(base_quality)
-        quality.update(duration_uncertainty_method="not_estimated_bb_interval" if mode == "t100" else "analytic_delta_method",
-                       duration_uncertainty_status="not_estimated",
-                       duration_uncertainty_background_fit_propagated=False,
-                       duration_uncertainty_background_model_systematics_propagated=False)
-        r = DurationResult(mode=mode, duration=nan, duration_err=nan,
-                           frac_lo=lo, frac_hi=hi, t_lo=nan, t_hi=nan,
-                           t_lo_err=nan, t_hi_err=nan, burst_tstart=float(bb[1]),
-                           burst_tstop=float(bb[-2]), selected_edges=edges,
-                           selected_counts=n.copy(), selected_errors=np.sqrt(n),
-                           cdf_edges=np.full(edges.shape, nan),
-                           cdf_upper=np.full(edges.shape, nan), cdf_lower=np.full(edges.shape, nan),
-                           quality=quality, observed_counts=n.copy())
-        if mode == "t100":
-            r.t_lo, r.t_hi = float(bb[1]), float(bb[-2])
-            if n.sum() > 0:
-                r.cdf_edges = np.r_[0., np.cumsum(n)/n.sum()]
-            quality.update(estimator="bayesian_blocks_interior_interval",
-                           quality_class="bb_interval_only", observed_total=float(n.sum()))
-        else:
-            lcol, hcol = MODE_COLUMNS[mode]
-            a, z = details[lcol], details[hcol]
-            r.t_lo, r.t_hi = a[0], z[0]
-            r.selected_counts, r.cdf_edges = signed.copy(), cdf.copy()
-            r.background_counts, r.background_count_errors = b.copy(), sig_b.copy()
-            r.cdf_sigma = analytic["cdf_sigma"].copy()
-            r.cdf_lower, r.cdf_upper = cdf-r.cdf_sigma, cdf+r.cdf_sigma
-            gl, flags_lo = analytic["crossing"][lo]
-            gh, flags_hi = analytic["crossing"][hi]
-            flags = set(flags_lo+flags_hi)
-            if z_total < 5:
-                flags.add("low_total_snr_review")
-            if np.any(n == 0):
-                flags.add("zero_observed_bins_poisson_plugin_variance")
-            quality.update(estimator="direct_signed_cumulative_first_crossing",
-                           quality_class="low_signal_lt3" if z_count < 3 else
-                           "marginal_signal_3to5" if z_count < 5 else "signal_ge5",
-                           counting_only_z=float(z_count), counting_plus_background_z=float(z_total),
-                           observed_total=float(n.sum()), fitted_background_total=float(b.sum()),
-                           signed_net_total=float(total),
-                           negative_signed_bins=int(np.count_nonzero(signed < 0)),
-                           crossing_policy="first_upward_contact",
-                           later_crossings_evaluated=False,
-                           duration_uncertainty_crossing_branch_changes_propagated=False,
-                           cdf_min=float(cdf.min()), cdf_max=float(cdf.max()),
-                           duration_uncertainty_background_fit_propagated=True,
-                           background_marginal_errors_nonzero=bool(np.any(sig_b > 0)),
-                           background_uncertainty_method=bg_method,
-                           background_covariance_is_approximate=provider is None,
-                           background_covariance_validated=False,
-                           background_covariance_rank_columns=int(factor.shape[1]),
-                           counting_variance_method="observed_poisson_plugin",
-                           total_net_count_err=float(np.sqrt(analytic["total_variance"])),
-                           duration_uncertainty_crossing_covariance_propagated=True)
-            if base_quality["resolution_limited_one_bin"]:
-                status = "resolution_limited_one_bin"
-                flags.add(status)
-            elif gl is None or gh is None:
-                status = "nondifferentiable_crossing_uncertainty_unavailable"
-            else:
-                variance = analytic["variances"]
-                vc, vb = variance(gh-gl)  # preserves covariance, stable numerically
-                vl, vh = sum(variance(gl)), sum(variance(gh))
-                cov = analytic["covariance"](gl, gh)
-                if not np.all(np.isfinite([vc,vb,vl,vh,cov])) or vc+vb <= 0:
-                    status = "nonfinite_or_degenerate_uncertainty_unavailable"
-                else:
-                    r.duration_counting_err, r.duration_background_err = np.sqrt(vc), np.sqrt(vb)
-                    r.duration_err = float(np.sqrt(vc+vb))
-                    r.t_lo_err, r.t_hi_err = float(np.sqrt(vl)), float(np.sqrt(vh))
-                    r.crossing_covariance = cov
-                    r.duration_err_minus = r.duration_err_plus = r.duration_err
-                    r.duration_ci_lower = r.t_hi-r.t_lo-r.duration_err
-                    r.duration_ci_upper = r.t_hi-r.t_lo+r.duration_err
-                    r.t_lo_ci_lower, r.t_lo_ci_upper = r.t_lo-r.t_lo_err, r.t_lo+r.t_lo_err
-                    r.t_hi_ci_lower, r.t_hi_ci_upper = r.t_hi-r.t_hi_err, r.t_hi+r.t_hi_err
-                    if (r.duration_ci_lower <= 0 or r.duration_ci_upper > edges[-1]-edges[0] or
-                        r.t_lo_ci_lower < edges[0] or r.t_hi_ci_upper > edges[-1]):
-                        flags.add("linearized_bounds_reach_physical_limits")
-                    status = "analytic_local_approximation_review" if flags else "analytic_local_approximation"
-            quality["duration_uncertainty_status"] = status
-            quality["analytic_review_flags"] = sorted(flags)
-        r.duration = float(r.t_hi-r.t_lo)
-        if not np.isfinite(r.duration) or r.duration <= 0:
-            raise RuntimeError(f"{mode}: nonpositive measured duration")
-        if np.isfinite(r.duration_err):
-            print(f"{mode.upper()} = {r.duration:.6g} +/- {r.duration_err:.6g} s "
-                  f"[analytic, conditional; {quality['duration_uncertainty_status']}]")
-        else:
-            print(f"{mode.upper()} = {r.duration:.6g} s; "
-                  f"uncertainty: {quality['duration_uncertainty_status']}")
-        results[mode] = r
-    for r in results.values():
-        if plot:
-            _plot_duration_cdf(r, session["prep"].config.burst_dir)
-        if save:
-            _save_duration_timing_config(session, r)
-    return results
-
-
-def run(session, mode: str = "t90", **kwargs) -> DurationResult:
-    """Backward-compatible single-mode entry point (no MC arguments)."""
     mode = mode.lower()
-    return run_many(session, modes=(mode,), **kwargs)[mode]
+    mode_cfg = _mode_config(mode)
+    frac_lo, frac_hi = mode_cfg["frac_lo"], mode_cfg["frac_hi"]
+    label = mode_cfg["label"]
+
+    # Prefer dedicated NaI duration segmentation if the installed BB pipeline
+    # supplies it. Do not silently use a NaI+BGO segmentation for durations.
+    dedicated = getattr(bb_result, "duration_edges", None)
+    if dedicated is None and any(
+        not det.spec.use_for_timing for det in prep.prepared_detectors
+    ):
+        raise RuntimeError(
+            "Duration BB edges must use the timing-detector subset "
+            "when other detectors are present"
+        )
+    bb_edges = np.asarray(
+        dedicated if dedicated is not None else bb_result.edges, dtype=float
+    )
+    if (bb_edges.ndim != 1 or len(bb_edges) < 4
+            or not np.all(np.isfinite(bb_edges))
+            or not np.all(np.diff(bb_edges) > 0)):
+        raise RuntimeError("Insufficient or invalid Bayesian Blocks duration edges")
+    # Established interior-block convention; use exactly these boundaries.
+    burst_tstart = float(bb_edges[1])
+    burst_tstop = float(bb_edges[-2])
+    selected_edges = _duration_grid_from_bb_interval(
+        burst_tstart, burst_tstop, bb_result.dt
+    )
+
+    # Source TTE selection was energy-first in preprocessing. Detector-resolved
+    # counts use prepared timing streams, NOT merged/de-duplicated timestamps.
+    # Full-energy detector TTE supplies the exposure for the background model.
+    observed_counts, background_counts = _duration_detector_counts(
+        session, selected_edges, with_background=(mode != "t100")
+    )
+    selected_errors = np.sqrt(observed_counts)
+
+    if mode in ("t50", "t90"):
+        selected_counts, cdf_edges, t_lo, t_hi, quality = (
+            _isotonic_background_subtracted_cdf(
+                observed_counts, background_counts, selected_edges,
+                frac_lo, frac_hi
+            )
+        )
+        estimator = "anchored_isotonic_background_subtracted"
+    else:
+        # Interval-defined duration: do not conflate T100 with a source CDF.
+        selected_counts = observed_counts.copy()
+        total = float(selected_counts.sum())
+        if total > 0:
+            cdf_edges = np.r_[0.0, np.cumsum(selected_counts) / total]
+        else:
+            # T100 still has BB boundaries; do not invent a uniform photon CDF.
+            cdf_edges = np.full(len(selected_edges), np.nan)
+        t_lo, t_hi = burst_tstart, burst_tstop
+        quality = {"quality_class": "bb_interval_only",
+                   "observed_total": total}
+        estimator = "bayesian_blocks_interior_interval"
+
+    quality["estimator"] = estimator
+    quality["duration_bb_uses_dedicated_nai_edges"] = bool(dedicated is not None)
+    quality["bb_timestamp_deduplication_audit_pending"] = (
+        getattr(bb_result, "event_source", "legacy_merged")
+        not in {"nai_detector_resolved", "detector_resolved"}
+    )
+    quality["fine_bin_width_s"] = float(bb_result.dt)
+    quality["endpoint_partial_bins_included"] = True
+    # The central t_lo/t_hi above are unchanged. Apply the fast counting-only
+    # FRMS crossing band to the existing isotonic CDF only for T50/T90.
+    # This is a conditional counting-only approximation, not a calibrated CI.
+    t_lo_err = t_hi_err = duration_err = float("nan")
+    cdf_upper = np.full_like(cdf_edges, np.nan)
+    cdf_lower = np.full_like(cdf_edges, np.nan)
+    t_lo_l = t_lo_u = t_lo
+    t_hi_l = t_hi_u = t_hi
+    quality["duration_uncertainty_method"] = "not_estimated_bb_interval"
+    quality["duration_uncertainty_status"] = "not_estimated"
+    if mode in ("t50", "t90"):
+        uncertainty = _fast_duration_frms_uncertainty(
+            cdf_edges, selected_edges, observed_counts,
+            quality["signed_net_total"], frac_lo, frac_hi,
+        )
+        quality["duration_uncertainty_method"] = (
+            "approx_totvar_frms_counting_only_fixed_background_bb"
+        )
+        quality["duration_uncertainty_status"] = uncertainty["status"]
+        quality["duration_uncertainty_frms"] = uncertainty["frms"]
+        quality["duration_uncertainty_calibrated"] = False
+        quality["duration_uncertainty_background_fit_propagated"] = False
+        quality["duration_uncertainty_bb_boundaries_propagated"] = False
+        quality["duration_uncertainty_isotonic_projection_propagated"] = False
+        if uncertainty["status"] == "valid":
+            cdf_upper = uncertainty["cdf_upper"]
+            cdf_lower = uncertainty["cdf_lower"]
+            t_lo_l, t_lo_u = uncertainty["t_lo_l"], uncertainty["t_lo_u"]
+            t_hi_l, t_hi_u = uncertainty["t_hi_l"], uncertainty["t_hi_u"]
+            t_lo_err, t_hi_err = uncertainty["t_lo_err"], uncertainty["t_hi_err"]
+            duration_err = uncertainty["duration_err"]
+    duration = float(t_hi - t_lo)
+    if not np.isfinite(duration) or duration <= 0:
+        raise RuntimeError("Nonpositive measured duration")
+    if np.isfinite(duration_err):
+        print(f"{label} = {duration:.6f} ± {duration_err:.6f} s "
+              f"[approx. counting-only FRMS; {estimator}; "
+              f"quality={quality['quality_class']}]")
+    else:
+        print(f"{label} = {duration:.6f} s [{estimator}; "
+              f"quality={quality['quality_class']}; uncertainty "
+              f"{quality['duration_uncertainty_status']}]")
+    _plot_duration_cdf(
+        selected_edges, cdf_edges, cdf_upper, cdf_lower,
+        frac_lo, frac_hi, t_lo, t_hi,
+        t_lo_l, t_lo_u, t_hi_l, t_hi_u,
+        label, duration, duration_err,
+        burst_dir=prep.config.burst_dir, mode=mode,
+    )
+    result = DurationResult(
+        mode=mode, duration=duration, duration_err=duration_err,
+        frac_lo=frac_lo, frac_hi=frac_hi,
+        t_lo=t_lo, t_hi=t_hi, t_lo_err=t_lo_err, t_hi_err=t_hi_err,
+        burst_tstart=burst_tstart, burst_tstop=burst_tstop,
+        selected_edges=selected_edges,
+        selected_counts=selected_counts,
+        selected_errors=selected_errors,
+        cdf_edges=cdf_edges,
+        cdf_upper=cdf_upper, cdf_lower=cdf_lower,
+        quality=quality,
+    )
+    _save_duration_timing_config(session, result)
+    return result
